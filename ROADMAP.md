@@ -19,8 +19,8 @@ EventFlux is a lightweight Complex Event Processing (CEP) engine written in Rust
 
 ## Current Status
 
-**Test suite**: 3,085 tests passing, 189 ignored, 0 failures (`--features connectors-all`;
-the minimal no-connector build passes 2,978)
+**Test suite**: 3,376 tests passing, 178 ignored, 0 failures (`--features connectors-all`;
+the minimal no-connector build passes 3,161)
 **Architecture**: SQL-first CEP engine with vendored sqlparser-rs fork
 **License**: Apache-2.0
 
@@ -312,7 +312,7 @@ registration over `inventory`/`linkme` crates for WASM compatibility.
 
 ---
 
-## Ignored Tests Breakdown (183 total, including 51 doc tests)
+## Ignored Tests Breakdown (178 total, including 46 doc tests)
 
 | Category                            | Count | Notes                                                                  |
 |-------------------------------------|-------|------------------------------------------------------------------------|

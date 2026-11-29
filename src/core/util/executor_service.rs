@@ -162,12 +162,6 @@ impl ExecutorService {
         });
     }
 
-    /// Does NOT wait. It does nothing, because rayon manages its own threads and has
-    /// no way to wait for queued tasks. Callers that need to know when tasks finish
-    /// must use [`ExecutorService::execute_tracked`] and poll the [`TaskTracker`].
-    /// Making this a real wait is tracked in #75.
-    pub fn wait_all(&self) {}
-
     pub fn pool_size(&self) -> usize {
         self.threads
     }
