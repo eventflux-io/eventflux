@@ -561,17 +561,9 @@ impl SqlConverter {
             }
         };
 
-        // For a pattern query, expand the SELECT against a copy of the catalog that knows
-        // the pattern aliases. Other queries use the catalog as is.
-        let effective_catalog: std::borrow::Cow<'_, SqlCatalog> = if !pattern_aliases.is_empty() {
-            let mut catalog_with_aliases = catalog.clone();
-            for (alias, stream_name) in &pattern_aliases {
-                catalog_with_aliases.register_alias(alias.clone(), stream_name.clone());
-            }
-            std::borrow::Cow::Owned(catalog_with_aliases)
-        } else {
-            std::borrow::Cow::Borrowed(catalog)
-        };
+        // The catalog plus this query's join and pattern aliases, built once for the
+        // SELECT expansion and the type check below.
+        let effective_catalog = catalog.with_input_aliases(&input_stream);
 
         let mut selector = SelectExpander::expand_select_items(
             &select.projection,
@@ -685,7 +677,7 @@ impl SqlConverter {
 
         // Check WHERE and HAVING types. This is the only check for SELECT and INSERT
         // queries. parse_sql_application relies on it.
-        let type_engine = TypeInferenceEngine::new(catalog);
+        let type_engine = TypeInferenceEngine::new(&effective_catalog);
         type_engine.validate_query(&query).map_err(|e| {
             ConverterError::ConversionFailed(format!("Type validation failed: {}", e))
         })?;
@@ -804,44 +796,24 @@ impl SqlConverter {
             }
         };
 
-        // Add the join aliases to a copy of the catalog so the ON condition can use them,
-        // as in "a.symbol = b.company".
-        let effective_catalog: std::borrow::Cow<'_, SqlCatalog> = {
-            let left_alias = left_stream_name.get_stream_reference_id_str();
-            let right_alias = right_stream_name.get_stream_reference_id_str();
-
-            if left_alias.is_some() || right_alias.is_some() {
-                let mut catalog_with_aliases = catalog.clone();
-                if let Some(alias) = left_alias {
-                    let stream_id = left_stream_name.get_stream_id_str();
-                    catalog_with_aliases.register_alias(alias.to_string(), stream_id.to_string());
-                }
-                if let Some(alias) = right_alias {
-                    let stream_id = right_stream_name.get_stream_id_str();
-                    catalog_with_aliases.register_alias(alias.to_string(), stream_id.to_string());
-                }
-                std::borrow::Cow::Owned(catalog_with_aliases)
-            } else {
-                std::borrow::Cow::Borrowed(catalog)
-            }
-        };
-
-        // In standard SQL plain JOIN means INNER JOIN, so both map to InnerJoin.
+        // In standard SQL plain JOIN means INNER JOIN, so both map to InnerJoin. Aliases in
+        // ON, as in "a.symbol = b.company", become variables of that alias. The
+        // conversion does not look columns up, so it needs no alias catalog.
         let (join_type, on_condition) = match &join.join_operator {
             JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
-                let cond = Self::extract_on_condition(constraint, &effective_catalog)?;
+                let cond = Self::extract_on_condition(constraint, catalog)?;
                 (JoinType::InnerJoin, cond)
             }
             JoinOperator::LeftOuter(constraint) => {
-                let cond = Self::extract_on_condition(constraint, &effective_catalog)?;
+                let cond = Self::extract_on_condition(constraint, catalog)?;
                 (JoinType::LeftOuterJoin, cond)
             }
             JoinOperator::RightOuter(constraint) => {
-                let cond = Self::extract_on_condition(constraint, &effective_catalog)?;
+                let cond = Self::extract_on_condition(constraint, catalog)?;
                 (JoinType::RightOuterJoin, cond)
             }
             JoinOperator::FullOuter(constraint) => {
-                let cond = Self::extract_on_condition(constraint, &effective_catalog)?;
+                let cond = Self::extract_on_condition(constraint, catalog)?;
                 (JoinType::FullOuterJoin, cond)
             }
             _ => {

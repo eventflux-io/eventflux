@@ -177,14 +177,29 @@ impl SqlCatalog {
     }
 
     /// This catalog plus the join and pattern aliases of `query`, so its columns resolve
-    /// as `a.price` or `e1.price`. Borrows this catalog when the query has no aliases,
-    /// and copies it only when it does.
+    /// as `a.price` or `e1.price`. See `with_input_aliases`.
     pub(crate) fn with_query_aliases(
         &self,
         query: &crate::query_api::execution::query::Query,
     ) -> Cow<'_, SqlCatalog> {
-        let aliases = query_aliases(query);
-        if aliases.is_empty() {
+        match query.get_input_stream() {
+            Some(input) => self.with_input_aliases(input),
+            None => Cow::Borrowed(self),
+        }
+    }
+
+    /// This catalog plus the join and pattern aliases of `input`. Borrows this catalog
+    /// when the input has no aliases or all of them are already registered, as on a
+    /// catalog this method returned before, and copies it only otherwise.
+    pub(crate) fn with_input_aliases(
+        &self,
+        input: &crate::query_api::execution::query::input::stream::input_stream::InputStream,
+    ) -> Cow<'_, SqlCatalog> {
+        let aliases = input_aliases(input);
+        if aliases
+            .iter()
+            .all(|(alias, stream_id)| self.aliases.get(alias) == Some(stream_id))
+        {
             return Cow::Borrowed(self);
         }
         let mut catalog = self.clone();
@@ -194,23 +209,25 @@ impl SqlCatalog {
         Cow::Owned(catalog)
     }
 
-    /// Look up a stream by its name, or else by an alias.
+    /// The real name behind `name`. An alias wins over a stream or table with the same
+    /// name, as SQL scoping requires. Aliases are only ever registered on a per query
+    /// copy of the catalog, so they never leak into other queries.
+    fn resolve_alias<'a>(&'a self, name: &'a str) -> &'a str {
+        self.aliases.get(name).map_or(name, String::as_str)
+    }
+
+    /// Look up a stream by its name or alias. An alias wins over a stream with the same
+    /// name.
     ///
     /// # Errors
     ///
-    /// Returns `CatalogError::UnknownStream` if neither matches.
+    /// Returns `CatalogError::UnknownStream` if no stream matches, including when the
+    /// name is an alias for a table.
     pub fn get_stream(&self, name: &str) -> Result<Arc<StreamDefinition>, CatalogError> {
-        if let Some(def) = self.streams.get(name) {
-            return Ok(Arc::clone(def));
-        }
-
-        if let Some(actual_name) = self.aliases.get(name) {
-            if let Some(def) = self.streams.get(actual_name) {
-                return Ok(Arc::clone(def));
-            }
-        }
-
-        Err(CatalogError::UnknownStream(name.to_string()))
+        self.streams
+            .get(self.resolve_alias(name))
+            .map(Arc::clone)
+            .ok_or_else(|| CatalogError::UnknownStream(name.to_string()))
     }
 
     /// Look up a table by name. Aliases are not checked.
@@ -221,8 +238,8 @@ impl SqlCatalog {
     /// Look up a stream or table by name or alias, for FROM and JOIN clauses.
     ///
     /// Use this instead of `get_stream()` or `get_table()` when either kind is fine.
-    /// Streams are checked first, including aliases, so a stream wins over a table with
-    /// the same name. A table alias, as in `JOIN stockTable AS t`, is checked last.
+    /// An alias, as in `JOIN stockTable AS t`, is resolved first, so it wins over a
+    /// stream or table named `t`. Then a stream wins over a table with the same name.
     ///
     /// # Arguments
     ///
@@ -249,24 +266,19 @@ impl SqlCatalog {
     /// let schema = relation.abstract_definition();
     /// ```
     pub fn get_relation(&self, name: &str) -> Result<Relation, CatalogError> {
-        if let Ok(stream) = self.get_stream(name) {
-            return Ok(Relation::Stream(stream));
+        let real_name = self.resolve_alias(name);
+        if let Some(stream) = self.streams.get(real_name) {
+            return Ok(Relation::Stream(Arc::clone(stream)));
         }
-
-        if let Some(table) = self.get_table(name) {
+        if let Some(table) = self.get_table(real_name) {
             return Ok(Relation::Table(table));
         }
-
-        if let Some(table) = self.aliases.get(name).and_then(|t| self.get_table(t)) {
-            return Ok(Relation::Table(table));
-        }
-
         Err(CatalogError::UnknownRelation(name.to_string()))
     }
 
-    /// Whether a stream (by name or alias) or a table with this name exists.
+    /// Whether a stream or table with this name or alias exists.
     pub fn has_relation(&self, name: &str) -> bool {
-        self.get_stream(name).is_ok() || self.get_table(name).is_some()
+        self.get_relation(name).is_ok()
     }
 
     /// Whether a stream or table has a column with this name. Used to check column
@@ -480,22 +492,22 @@ impl SqlApplication {
     }
 }
 
-/// The (alias, stream_id) pairs of a join or pattern query, such as ("a", "Stream1") for
+/// The (alias, stream_id) pairs of a join or pattern input, such as ("a", "Stream1") for
 /// `FROM Stream1 AS a JOIN ...` or ("e1", "Stream1") for `PATTERN (e1=Stream1 -> ...)`.
-/// Empty for a single stream query.
-fn query_aliases(query: &crate::query_api::execution::query::Query) -> Vec<(String, String)> {
+/// Empty for a single stream input.
+fn input_aliases(
+    input: &crate::query_api::execution::query::input::stream::input_stream::InputStream,
+) -> Vec<(String, String)> {
     use crate::query_api::execution::query::input::stream::input_stream::InputStream;
 
     let mut aliases = Vec::new();
-    match query.get_input_stream() {
-        Some(InputStream::Join(join)) => {
+    match input {
+        InputStream::Join(join) => {
             push_alias(&join.left_input_stream, &mut aliases);
             push_alias(&join.right_input_stream, &mut aliases);
         }
-        Some(InputStream::State(state)) => {
-            collect_state_aliases(&state.state_element, &mut aliases)
-        }
-        Some(InputStream::Single(_)) | None => {}
+        InputStream::State(state) => collect_state_aliases(&state.state_element, &mut aliases),
+        InputStream::Single(_) => {}
     }
     aliases
 }

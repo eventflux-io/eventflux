@@ -476,11 +476,16 @@ impl QueryParser {
                         .transpose()
                         .map_err(|e| e.to_string())?;
 
-                    let comp_cond = if let Some(expr) = &join_stream.on_compare {
-                        table.compile_join_condition(expr.clone(), &stream_id, &stream_def)
-                    } else {
-                        None
-                    };
+                    // A table's own join compiler, such as the JDBC one, tells stream
+                    // values from table columns by the stream id. So the stream alias is
+                    // first turned back into the id, or `s.id` would become a column.
+                    let comp_cond = join_stream.on_compare.as_ref().and_then(|expr| {
+                        let mut expr = expr.clone();
+                        if let Some(alias) = &stream_alias {
+                            expr.rename_stream(alias, &stream_id);
+                        }
+                        table.compile_join_condition(expr, &stream_id, &stream_def)
+                    });
                     let join_proc = Arc::new(Mutex::new(TableJoinProcessor::new(
                         keeps_stream,
                         comp_cond.map(Arc::from),
