@@ -175,17 +175,49 @@ impl Scheduler {
     /// that come due while paused fire on resume.
     ///
     /// Waits for callbacks that are already running to return, so nothing fires after
-    /// this returns. Called from inside one of this scheduler's callbacks, as when a
-    /// timer tick reaches a stream callback that shuts the runtime down, it waits for
-    /// every other callback but not for the one it runs in.
+    /// this returns. A callback that was handed to the pool but has not started yet
+    /// does not run. It puts its timer back to fire on resume.
+    ///
+    /// Called from inside one of this scheduler's callbacks, as when a timer tick
+    /// reaches a stream callback that shuts the runtime down, it waits for every other
+    /// running callback except those that are also inside `pause`. So it never waits
+    /// for itself, and two callbacks pausing at once do not wait for each other.
     pub fn pause(&self) {
-        let own_callback = usize::from(self.shared.is_running_callback_on_this_thread());
-        let mut state = self.shared.lock();
+        let shared = &*self.shared;
+        let mut state = shared.lock();
         state.paused = true;
-        self.shared.changed.notify_all();
-        while state.in_flight > own_callback {
-            state = self.shared.idle.wait(state).unwrap();
+        shared.changed.notify_all();
+
+        if !shared.is_running_callback_on_this_thread() {
+            while state.in_flight > 0 {
+                state = shared.idle.wait(state).unwrap();
+            }
+            return;
         }
+
+        // Counted while this callback waits, so other pausing callbacks skip it.
+        struct Pausing<'a>(&'a Shared);
+        impl Drop for Pausing<'_> {
+            fn drop(&mut self) {
+                self.0.lock().pausing_callbacks -= 1;
+                self.0.idle.notify_all();
+            }
+        }
+        state.pausing_callbacks += 1;
+        shared.idle.notify_all();
+        let _pausing = Pausing(shared);
+        while state.in_flight > state.pausing_callbacks {
+            state = shared.idle.wait(state).unwrap();
+        }
+        drop(state); // `Pausing::drop` locks the state again
+    }
+
+    /// Whether the calling thread is running one of this scheduler's callbacks.
+    ///
+    /// The runtime uses it so a shutdown started from a timer tick does not wait on a
+    /// shutdown that is itself waiting for that tick to finish.
+    pub fn is_running_callback_on_this_thread(&self) -> bool {
+        self.shared.is_running_callback_on_this_thread()
     }
 
     /// Fire timers again after `pause`. Timers that came due while paused fire now.
@@ -243,8 +275,11 @@ struct State {
     next_seq: u64,
     paused: bool,
     stopped: bool,
-    /// Callbacks handed to the pool that have not returned yet.
+    /// Callbacks that have started on the pool and not returned yet. A callback still
+    /// waiting in the pool queue is not counted.
     in_flight: usize,
+    /// Running callbacks that are inside `pause`, waiting for the others.
+    pausing_callbacks: usize,
 }
 
 thread_local! {
@@ -314,7 +349,7 @@ impl Shared {
                         state = self.lock();
                         continue;
                     }
-                    state.in_flight += 1;
+                    // Not counted as in flight until it starts, see `fire`.
                     let shared = Arc::clone(&self);
                     self.executor.execute(move || shared.fire(timer));
                 }
@@ -323,7 +358,25 @@ impl Shared {
     }
 
     /// Run one due timer on a pool thread, then queue its next run if it repeats.
+    ///
+    /// The timer was due when it was handed to the pool, but the scheduler may have
+    /// been paused or stopped while it waited in the pool queue. Paused puts it back to
+    /// fire on resume. Stopped drops it.
     fn fire(&self, timer: Timer) {
+        {
+            let mut state = self.lock();
+            if state.stopped {
+                drop(state);
+                drop(timer); // outside the lock, see `Scheduler::shutdown`
+                return;
+            }
+            if state.paused {
+                state.timers.push(Reverse(timer));
+                return;
+            }
+            state.in_flight += 1;
+        }
+
         // Marks this thread as running a callback of this scheduler, and counts the
         // callback as done even if it panics, so `pause` cannot hang.
         struct InFlight<'a> {
@@ -333,10 +386,9 @@ impl Shared {
         impl Drop for InFlight<'_> {
             fn drop(&mut self) {
                 CALLBACK_SCHEDULER.with(|current| current.set(self.outer_callback));
-                let mut state = self.shared.lock();
-                state.in_flight -= 1;
-                // Every return wakes `pause`, which may be waiting for one callback
-                // to be left, the one it was called from.
+                self.shared.lock().in_flight -= 1;
+                // Every return wakes `pause`, which may be waiting for all but the
+                // pausing callbacks to return.
                 self.shared.idle.notify_all();
             }
         }
@@ -431,4 +483,23 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .expect("System clock before Unix epoch - check system time configuration")
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After `shutdown` returns on another thread, the timer thread has been joined, so
+    /// it no longer holds the shared state.
+    #[test]
+    fn test_shutdown_joins_the_timer_thread() {
+        let scheduler = Scheduler::new(Arc::new(ExecutorService::new("pool", 1)));
+        assert_eq!(
+            Arc::strong_count(&scheduler.shared),
+            2,
+            "timer thread holds one"
+        );
+        scheduler.shutdown();
+        assert_eq!(Arc::strong_count(&scheduler.shared), 1);
+    }
 }

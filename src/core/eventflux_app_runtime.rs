@@ -935,10 +935,50 @@ impl EventFluxAppRuntime {
     /// # Panics
     ///
     /// Panics if the lifecycle mutex is poisoned.
+    /// Take the `lifecycle` lock for `shutdown`, or `None` when this shutdown should
+    /// return without doing anything.
+    ///
+    /// A shutdown called from a scheduler callback, such as a timer tick that reaches a
+    /// stream callback, must not block on a shutdown running on another thread. That
+    /// shutdown holds the lock while it pauses the scheduler, and pausing waits for
+    /// this tick to return. So from a tick it polls the lock every millisecond. If the
+    /// lock is busy and the runtime is already stopping or stopped, it gives up and
+    /// lets that shutdown finish. While the lock is busy for any other reason, such as
+    /// a running start(), it keeps waiting.
+    ///
+    /// # Panics
+    /// Panics if the lifecycle mutex is poisoned.
+    fn lock_lifecycle_for_shutdown(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let on_scheduler_tick = self
+            .scheduler
+            .as_ref()
+            .is_some_and(|s| s.is_running_callback_on_this_thread());
+        if !on_scheduler_tick {
+            return Some(self.lifecycle.lock().expect("lifecycle mutex poisoned"));
+        }
+        loop {
+            match self.lifecycle.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let state = *self.state.read().unwrap();
+                    if matches!(state, RuntimeState::Stopping | RuntimeState::Stopped) {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    panic!("lifecycle mutex poisoned")
+                }
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
         // Run one at a time with start(). See the `lifecycle` field. A shutdown
         // called during start() waits for it to finish, then tears down cleanly.
-        let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
+        let Some(_lifecycle) = self.lock_lifecycle_for_shutdown() else {
+            return;
+        };
 
         {
             let mut state = self.state.write().unwrap();

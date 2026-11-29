@@ -239,3 +239,169 @@ fn test_pause_from_inside_a_callback_returns() {
     );
     scheduler.shutdown();
 }
+
+/// Records each call and calls `pause` on its scheduler on the first one.
+struct PauseOnFirstCall {
+    scheduler: Arc<Scheduler>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    pause_returned: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Schedulable for PauseOnFirstCall {
+    fn on_time(&self, _timestamp: i64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.calls.fetch_add(1, SeqCst) == 0 {
+            self.scheduler.pause();
+            self.pause_returned.store(true, SeqCst);
+        }
+    }
+}
+
+/// On a one thread pool with two timers due at once, the second waits in the pool
+/// queue while the first runs. A pause from the first must not wait for the queued one,
+/// and the queued one must not fire until resume.
+#[test]
+fn test_pause_from_callback_does_not_wait_for_queued_timers() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let scheduler = Arc::new(Scheduler::new(Arc::new(ExecutorService::new("one", 1))));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pause_returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for _ in 0..2 {
+        scheduler.notify_at(
+            0,
+            Arc::new(PauseOnFirstCall {
+                scheduler: Arc::clone(&scheduler),
+                calls: Arc::clone(&calls),
+                pause_returned: Arc::clone(&pause_returned),
+            }),
+        );
+    }
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        pause_returned.load(SeqCst),
+        "pause must not wait for a queued timer"
+    );
+    assert_eq!(
+        calls.load(SeqCst),
+        1,
+        "the queued timer must not fire while paused"
+    );
+
+    scheduler.resume();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(calls.load(SeqCst), 2, "resume fires the queued timer");
+    scheduler.shutdown();
+}
+
+/// Waits until both callbacks run, then each calls `pause`.
+struct PauseTogether {
+    scheduler: Arc<Scheduler>,
+    both_running: Arc<std::sync::Barrier>,
+    returned: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Schedulable for PauseTogether {
+    fn on_time(&self, _timestamp: i64) {
+        self.both_running.wait();
+        self.scheduler.pause();
+        self.returned
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Two callbacks that pause at the same time do not wait for each other.
+#[test]
+fn test_two_callbacks_pausing_together_both_return() {
+    let scheduler = Arc::new(Scheduler::new(Arc::new(ExecutorService::new("two", 2))));
+    let both_running = Arc::new(std::sync::Barrier::new(2));
+    let returned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..2 {
+        scheduler.notify_at(
+            0,
+            Arc::new(PauseTogether {
+                scheduler: Arc::clone(&scheduler),
+                both_running: Arc::clone(&both_running),
+                returned: Arc::clone(&returned),
+            }),
+        );
+    }
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(returned.load(std::sync::atomic::Ordering::SeqCst), 2);
+    scheduler.shutdown();
+}
+
+/// Sends on its channel when dropped.
+struct SignalOnDrop(std::sync::mpsc::Sender<()>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Holds the last handle to its scheduler. The fields are only kept for how they drop.
+/// Fields drop in order, so `_dropped` only signals after dropping `_scheduler` has
+/// returned.
+struct HoldsLastHandle {
+    _scheduler: Arc<Scheduler>,
+    _dropped: SignalOnDrop,
+}
+
+impl Schedulable for HoldsLastHandle {
+    fn on_time(&self, _timestamp: i64) {}
+}
+
+/// When the timer thread drops a stopped timer whose target holds the last handle to
+/// the scheduler, the scheduler shuts down on the timer thread. It must not try to join
+/// its own thread, which would hang.
+#[test]
+fn test_timer_thread_dropping_the_last_handle_does_not_hang() {
+    // Joining its own thread panics on some platforms instead of hanging, so also
+    // check that nothing panicked on a timer thread.
+    static TIMER_THREAD_PANICKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("eventflux-scheduler") {
+            TIMER_THREAD_PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        previous_hook(info);
+    }));
+
+    let scheduler = Arc::new(Scheduler::new(Arc::new(ExecutorService::new("pool", 1))));
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    scheduler.schedule_periodic(
+        20,
+        Arc::new(HoldsLastHandle {
+            _scheduler: Arc::clone(&scheduler),
+            _dropped: SignalOnDrop(dropped_tx),
+        }),
+        None,
+        Some(stopped),
+    );
+    drop(scheduler); // the timer now holds the last handle
+
+    assert!(
+        dropped_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "shutdown on the timer thread must return"
+    );
+    std::thread::sleep(Duration::from_millis(50)); // let the timer thread finish
+    assert!(
+        !TIMER_THREAD_PANICKED.load(std::sync::atomic::Ordering::SeqCst),
+        "the timer thread must not try to join itself"
+    );
+}
+
+/// A periodic timer with a limit of zero never runs.
+#[test]
+fn test_periodic_limit_zero_never_runs() {
+    let scheduler = Scheduler::new(Arc::new(ExecutorService::new("pool", 1)));
+    let probe = Arc::new(Probe::default());
+    scheduler.schedule_periodic(10, probe.clone(), Some(0), None);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(calls(&probe), 0);
+    assert_eq!(Arc::strong_count(&probe), 1, "the timer must not be kept");
+}
