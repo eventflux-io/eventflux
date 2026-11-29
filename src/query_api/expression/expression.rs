@@ -308,3 +308,98 @@ impl Expression {
         }
     }
 }
+
+impl Expression {
+    /// Whether this node or any node below it matches `pred`. Visits parents before
+    /// their children and stops at the first match.
+    pub fn any_node(&self, pred: &dyn Fn(&Expression) -> bool) -> bool {
+        pred(self)
+            || self
+                .children()
+                .into_iter()
+                .any(|child| child.any_node(pred))
+    }
+
+    /// Point every column reference to stream or alias `from` at `to` instead, in this
+    /// node and every node below it.
+    pub fn rename_stream(&mut self, from: &str, to: &str) {
+        match self {
+            Expression::Variable(v) if v.stream_id.as_deref() == Some(from) => {
+                v.stream_id = Some(to.to_string());
+            }
+            Expression::IndexedVariable(iv) if iv.stream_id.as_deref() == Some(from) => {
+                iv.stream_id = Some(to.to_string());
+            }
+            _ => {}
+        }
+        for child in self.children_mut() {
+            child.rename_stream(from, to);
+        }
+    }
+
+    /// The direct child expressions of this node, left to right.
+    fn children(&self) -> Vec<&Expression> {
+        match self {
+            Expression::Constant(_) | Expression::Variable(_) | Expression::IndexedVariable(_) => {
+                Vec::new()
+            }
+            Expression::AttributeFunction(f) => f.parameters.iter().collect(),
+            Expression::Add(a) => vec![&a.left_value, &a.right_value],
+            Expression::Subtract(s) => vec![&s.left_value, &s.right_value],
+            Expression::Multiply(m) => vec![&m.left_value, &m.right_value],
+            Expression::Divide(d) => vec![&d.left_value, &d.right_value],
+            Expression::Mod(m) => vec![&m.left_value, &m.right_value],
+            Expression::And(a) => vec![&a.left_expression, &a.right_expression],
+            Expression::Or(o) => vec![&o.left_expression, &o.right_expression],
+            Expression::Compare(c) => vec![&c.left_expression, &c.right_expression],
+            Expression::Not(n) => vec![&n.expression],
+            Expression::In(i) => vec![&i.expression],
+            Expression::IsNull(i) => i.expression.iter().map(|e| &**e).collect(),
+            Expression::Cast(c) => vec![&c.expression],
+            Expression::Case(c) => c
+                .operand
+                .iter()
+                .map(|e| &**e)
+                .chain(
+                    c.when_clauses
+                        .iter()
+                        .flat_map(|w| [&*w.condition, &*w.result]),
+                )
+                .chain(std::iter::once(&*c.else_result))
+                .collect(),
+        }
+    }
+
+    /// The direct child expressions of this node, left to right, for changing them.
+    fn children_mut(&mut self) -> Vec<&mut Expression> {
+        match self {
+            Expression::Constant(_) | Expression::Variable(_) | Expression::IndexedVariable(_) => {
+                Vec::new()
+            }
+            Expression::AttributeFunction(f) => f.parameters.iter_mut().collect(),
+            Expression::Add(a) => vec![&mut a.left_value, &mut a.right_value],
+            Expression::Subtract(s) => vec![&mut s.left_value, &mut s.right_value],
+            Expression::Multiply(m) => vec![&mut m.left_value, &mut m.right_value],
+            Expression::Divide(d) => vec![&mut d.left_value, &mut d.right_value],
+            Expression::Mod(m) => vec![&mut m.left_value, &mut m.right_value],
+            Expression::And(a) => vec![&mut a.left_expression, &mut a.right_expression],
+            Expression::Or(o) => vec![&mut o.left_expression, &mut o.right_expression],
+            Expression::Compare(c) => vec![&mut c.left_expression, &mut c.right_expression],
+            Expression::Not(n) => vec![&mut n.expression],
+            Expression::In(i) => vec![&mut i.expression],
+            Expression::IsNull(i) => i.expression.iter_mut().map(|e| &mut **e).collect(),
+            Expression::Cast(c) => vec![&mut c.expression],
+            Expression::Case(c) => c
+                .operand
+                .iter_mut()
+                .map(|e| &mut **e)
+                .chain(
+                    c.when_clauses
+                        .iter_mut()
+                        .flat_map(|w| [&mut *w.condition, &mut *w.result]),
+                )
+                .chain(std::iter::once(&mut *c.else_result))
+                .collect(),
+        }
+    }
+}

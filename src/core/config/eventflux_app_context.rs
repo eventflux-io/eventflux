@@ -520,15 +520,6 @@ impl EventFluxAppContext {
             .event_buffer_size
     }
 
-    /// Check if batch processing is enabled
-    pub fn is_batch_processing_enabled(&self) -> bool {
-        self.global_config
-            .eventflux
-            .runtime
-            .performance
-            .batch_processing
-    }
-
     /// Check if async processing is enabled
     pub fn is_async_processing_enabled(&self) -> bool {
         self.global_config
