@@ -40,6 +40,7 @@ pub mod type_system_tests;
 // pub mod event;  // This might conflict with core::event
 // pub mod extension;
 pub mod lock;
+pub mod panic;
 // pub mod persistence;
 pub mod snapshot;
 pub mod statistics; // Separate from core::config::StatisticsConfiguration

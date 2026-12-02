@@ -385,7 +385,9 @@ impl ErrorHandler {
 
         dlq_junction
             .lock()
-            .unwrap()
+            .map_err(|_| EventFluxError::SendError {
+                message: "DLQ stream input handler lock is poisoned".to_string(),
+            })?
             .send_single_event(dlq_event)
             .map_err(|e| EventFluxError::SendError {
                 message: format!("Failed to send event to DLQ stream: {}", e),

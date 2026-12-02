@@ -360,8 +360,17 @@ impl ExpressionExecutor for AbsFunctionExecutor {
         let val = self.value_executor.execute(event)?;
         match val {
             AttributeValue::Null => Some(AttributeValue::Null),
-            AttributeValue::Int(v) => Some(AttributeValue::Int(v.abs())),
-            AttributeValue::Long(v) => Some(AttributeValue::Long(v.abs())),
+            // The absolute value of the smallest INT or LONG does not fit the type, and
+            // `abs` panics on it. PostgreSQL raises an error. Executors cannot report
+            // errors, so return NULL, as for other invalid input.
+            AttributeValue::Int(v) => Some(
+                v.checked_abs()
+                    .map_or(AttributeValue::Null, AttributeValue::Int),
+            ),
+            AttributeValue::Long(v) => Some(
+                v.checked_abs()
+                    .map_or(AttributeValue::Null, AttributeValue::Long),
+            ),
             AttributeValue::Float(v) => Some(AttributeValue::Float(v.abs())),
             AttributeValue::Double(v) => Some(AttributeValue::Double(v.abs())),
             _ => None,

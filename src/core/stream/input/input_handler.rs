@@ -104,22 +104,14 @@ impl InputHandler {
             // Not done until the playback and replay feature is picked up (M3 or later).
         }
 
-        // Enter the ThreadBarrier so events do not run while state is being restored
-        if let Some(barrier) = self.eventflux_app_context.get_thread_barrier() {
-            barrier.enter();
-            let result = self
-                .ensure_processor()?
-                .lock()
-                .map_err(|_| "processor mutex poisoned".to_string())?
-                .send_event_with_data(timestamp, data, self.stream_index);
-            barrier.exit();
-            result
-        } else {
-            self.ensure_processor()?
-                .lock()
-                .map_err(|_| "processor mutex poisoned".to_string())?
-                .send_event_with_data(timestamp, data, self.stream_index)
-        }
+        // Enter the ThreadBarrier, if the app has one, so events do not run while state
+        // is being restored
+        let barrier = self.eventflux_app_context.get_thread_barrier();
+        let _guard = barrier.as_ref().map(|b| b.enter_guard());
+        self.ensure_processor()?
+            .lock()
+            .map_err(|_| "processor mutex poisoned".to_string())?
+            .send_event_with_data(timestamp, data, self.stream_index)
     }
 
     pub fn send_single_event(&self, event: Event) -> Result<(), String> {

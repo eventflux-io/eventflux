@@ -127,11 +127,7 @@ impl ExecutorService {
             // Without a panic handler rayon aborts the whole process when a
             // spawned task panics. Log it and keep the pool alive instead.
             .panic_handler(move |panic| {
-                let msg = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
+                let msg = crate::core::util::panic::panic_message(&*panic);
                 log::error!("[{name_for_panic}] executor task panicked: {msg}");
             })
             .build()

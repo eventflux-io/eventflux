@@ -39,7 +39,10 @@ impl LengthFunctionExecutor {
 impl ExpressionExecutor for LengthFunctionExecutor {
     fn execute(&self, event: Option<&dyn ComplexEvent>) -> Option<AttributeValue> {
         match self.expr.execute(event)? {
-            AttributeValue::String(s) => Some(AttributeValue::Int(s.len() as i32)),
+            // Counts characters, not bytes, so 'héllo' has length 5
+            AttributeValue::String(s) => Some(AttributeValue::Int(
+                i32::try_from(s.chars().count()).unwrap_or(i32::MAX),
+            )),
             AttributeValue::Null => Some(AttributeValue::Null),
             _ => None,
         }
@@ -103,14 +106,113 @@ impl ExpressionExecutor for ConcatFunctionExecutor {
     }
 }
 
-fn to_i32(val: &AttributeValue) -> Option<i32> {
+/// Largest string, in bytes, that `repeat`, `lpad` and `rpad` will build. A bigger result
+/// gives NULL. Without a limit, a large count taken from event data could ask for gigabytes,
+/// and a failed allocation aborts the whole process.
+const MAX_STRING_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads any numeric value as `i64`. Fractions are cut toward zero, and FLOAT or DOUBLE
+/// values outside the `i64` range saturate. Returns `None` for NaN, which `as i64` would
+/// quietly turn into 0, and for non-numeric values.
+fn to_i64(val: &AttributeValue) -> Option<i64> {
     match val {
-        AttributeValue::Int(v) => Some(*v),
-        AttributeValue::Long(v) => Some(*v as i32),
-        AttributeValue::Float(v) => Some(*v as i32),
-        AttributeValue::Double(v) => Some(*v as i32),
+        AttributeValue::Int(v) => Some(i64::from(*v)),
+        AttributeValue::Long(v) => Some(*v),
+        AttributeValue::Float(v) if !v.is_nan() => Some(*v as i64),
+        AttributeValue::Double(v) if !v.is_nan() => Some(*v as i64),
         _ => None,
     }
+}
+
+/// Reads a count argument, which must be INT or LONG. Returns `None` for any other type.
+fn to_count(val: &AttributeValue) -> Option<i64> {
+    match val {
+        AttributeValue::Int(v) => Some(i64::from(*v)),
+        AttributeValue::Long(v) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Turns a count that is known to be zero or more into `usize`. A value too big for
+/// `usize` becomes `usize::MAX`, which is fine because every caller clamps it to a string
+/// length or checks it against `MAX_STRING_RESULT_BYTES`.
+fn count_to_usize(n: i64) -> usize {
+    usize::try_from(n.max(0)).unwrap_or(usize::MAX)
+}
+
+/// Returns the part of `s` from character `from` up to, but not including, character `to`.
+/// Both are character indexes, not byte indexes, so the cut never lands inside a
+/// multibyte character. Indexes past the end are treated as the end, and a `to` at or
+/// before `from` gives an empty string.
+///
+/// Walks the string once, and only as far as character `to`.
+fn char_slice(s: &str, from: usize, to: usize) -> &str {
+    let mut char_starts = s.char_indices().map(|(i, _)| i);
+    let start = char_starts.nth(from).unwrap_or(s.len());
+    let end = if to <= from {
+        start
+    } else {
+        // The iterator is now just past character `from`, so character `to` is
+        // `to - from - 1` steps further on
+        char_starts.nth(to - from - 1).unwrap_or(s.len())
+    };
+    &s[start..end]
+}
+
+/// Returns true if a result of `bytes` bytes is within `MAX_STRING_RESULT_BYTES`. Logs a
+/// warning naming `func` when it is not. `None` means the size overflowed `usize`.
+fn result_size_ok(func: &str, bytes: Option<usize>) -> bool {
+    match bytes {
+        Some(b) if b <= MAX_STRING_RESULT_BYTES => true,
+        _ => {
+            log::warn!(
+                "{func}() result would be larger than the {MAX_STRING_RESULT_BYTES} byte \
+                 limit; returning NULL"
+            );
+            false
+        }
+    }
+}
+
+/// Pads `s` with `pad`, repeated as needed, up to `target_len` characters, as `lpad` and
+/// `rpad` do. Pads on the left when `left` is true, otherwise on the right.
+///
+/// Follows PostgreSQL: a `target_len` of 0 or less gives an empty string, a longer `s` is
+/// cut to `target_len` characters, and an empty `pad` returns `s` (after the cut)
+/// unpadded. Returns NULL when the result would be larger than `MAX_STRING_RESULT_BYTES`.
+fn pad_string(func: &str, s: String, target_len: i64, pad: &str, left: bool) -> AttributeValue {
+    let target_len = count_to_usize(target_len);
+    let current_len = s.chars().count();
+    if current_len >= target_len {
+        return AttributeValue::String(char_slice(&s, 0, target_len).to_string());
+    }
+    if pad.is_empty() {
+        return AttributeValue::String(s);
+    }
+
+    let pad_len = target_len - current_len;
+    let pad_chars: Vec<char> = pad.chars().collect();
+    // Exact byte size of the padding: whole copies of `pad`, then the first `rem`
+    // characters of one more copy.
+    let rem = pad_len % pad_chars.len();
+    let rem_bytes: usize = pad_chars[..rem].iter().map(|c| c.len_utf8()).sum();
+    let total_bytes = (pad_len / pad_chars.len())
+        .checked_mul(pad.len())
+        .and_then(|b| b.checked_add(rem_bytes))
+        .and_then(|b| b.checked_add(s.len()));
+    if !result_size_ok(func, total_bytes) {
+        return AttributeValue::Null;
+    }
+
+    let mut result = String::with_capacity(total_bytes.unwrap_or(0));
+    if !left {
+        result.push_str(&s);
+    }
+    result.extend(pad_chars.iter().cycle().take(pad_len));
+    if left {
+        result.push_str(&s);
+    }
+    AttributeValue::String(result)
 }
 
 #[derive(Debug)]
@@ -223,27 +325,32 @@ impl ExpressionExecutor for SubstringFunctionExecutor {
         };
 
         let start_val = self.start_executor.execute(event)?;
-        let start_idx = to_i32(&start_val)?;
         // Start is 0 based here. The SQL converter already turned the 1 based SQL index into
-        // this. Indexes count bytes, not characters.
-        let start = if start_idx < 0 { 0 } else { start_idx as usize };
-
-        let substr = if let Some(le) = &self.length_executor {
-            let len_val = le.execute(event)?;
-            let len = to_i32(&len_val)? as usize;
-            if start >= s.len() {
-                String::new()
-            } else {
-                let end = usize::min(start + len, s.len());
-                s[start..end].to_string()
-            }
-        } else if start >= s.len() {
-            String::new()
-        } else {
-            s[start..].to_string()
+        // this. Indexes count characters, not bytes. A NULL or NaN start gives NULL.
+        let Some(start) = to_i64(&start_val) else {
+            return Some(AttributeValue::Null);
         };
 
-        Some(AttributeValue::String(substr))
+        // A start before the first character is moved to the first character, and the
+        // length counts from there, so SUBSTRING('hello' FROM 0 FOR 3) is 'hel'.
+        // PostgreSQL gives 'he' here. char_slice treats indexes past the end as the end.
+        let from = count_to_usize(start);
+        let to = match &self.length_executor {
+            Some(le) => {
+                let len_val = le.execute(event)?;
+                // NULL or NaN length gives NULL. PostgreSQL raises an error for a
+                // negative length. Executors cannot report errors, so that gives NULL
+                // too, as for other invalid input.
+                match to_i64(&len_val) {
+                    Some(len) if len >= 0 => from.saturating_add(count_to_usize(len)),
+                    _ => return Some(AttributeValue::Null),
+                }
+            }
+            None => usize::MAX,
+        };
+
+        let substr = char_slice(&s, from, to);
+        Some(AttributeValue::String(substr.to_string()))
     }
 
     fn get_return_type(&self) -> ApiAttributeType {
@@ -415,7 +522,8 @@ impl ExpressionExecutor for ReplaceFunctionExecutor {
     }
 }
 
-/// LeftFunctionExecutor implements left(str, n). Returns the first n characters.
+/// LeftFunctionExecutor implements left(str, n). Returns the first n characters. A negative
+/// n returns all but the last |n| characters, as in PostgreSQL.
 /// NULL in gives NULL. `n` must be INT or LONG.
 #[derive(Debug)]
 pub struct LeftFunctionExecutor {
@@ -443,13 +551,17 @@ impl ExpressionExecutor for LeftFunctionExecutor {
         match (&str_val, &n_val) {
             (AttributeValue::Null, _) | (_, AttributeValue::Null) => Some(AttributeValue::Null),
             (AttributeValue::String(s), n) => {
-                let count = match n {
-                    AttributeValue::Int(i) => *i as usize,
-                    AttributeValue::Long(l) => *l as usize,
-                    _ => return None,
+                let n = to_count(n)?;
+                // As in PostgreSQL, a negative n keeps all but the last |n| characters.
+                // Only that case needs the character count.
+                let keep = if n >= 0 {
+                    count_to_usize(n)
+                } else {
+                    s.chars()
+                        .count()
+                        .saturating_sub(count_to_usize(n.saturating_neg()))
                 };
-                let result: String = s.chars().take(count).collect();
-                Some(AttributeValue::String(result))
+                Some(AttributeValue::String(char_slice(s, 0, keep).to_string()))
             }
             _ => None,
         }
@@ -467,7 +579,8 @@ impl ExpressionExecutor for LeftFunctionExecutor {
     }
 }
 
-/// RightFunctionExecutor implements right(str, n). Returns the last n characters.
+/// RightFunctionExecutor implements right(str, n). Returns the last n characters. A negative
+/// n returns all but the first |n| characters, as in PostgreSQL.
 /// NULL in gives NULL. `n` must be INT or LONG.
 #[derive(Debug)]
 pub struct RightFunctionExecutor {
@@ -495,15 +608,17 @@ impl ExpressionExecutor for RightFunctionExecutor {
         match (&str_val, &n_val) {
             (AttributeValue::Null, _) | (_, AttributeValue::Null) => Some(AttributeValue::Null),
             (AttributeValue::String(s), n) => {
-                let count = match n {
-                    AttributeValue::Int(i) => *i as usize,
-                    AttributeValue::Long(l) => *l as usize,
-                    _ => return None,
+                let n = to_count(n)?;
+                let char_count = s.chars().count();
+                // As in PostgreSQL, a negative n drops the first |n| characters
+                let skip = if n >= 0 {
+                    char_count.saturating_sub(count_to_usize(n))
+                } else {
+                    count_to_usize(n.saturating_neg())
                 };
-                let len = s.chars().count();
-                let skip = len.saturating_sub(count);
-                let result: String = s.chars().skip(skip).collect();
-                Some(AttributeValue::String(result))
+                Some(AttributeValue::String(
+                    char_slice(s, skip, char_count).to_string(),
+                ))
             }
             _ => None,
         }
@@ -617,8 +732,9 @@ impl ExpressionExecutor for ReverseFunctionExecutor {
     }
 }
 
-/// RepeatFunctionExecutor implements repeat(str, n). Repeats the string n times.
-/// NULL in gives NULL. `n` must be INT or LONG.
+/// RepeatFunctionExecutor implements repeat(str, n). Repeats the string n times. An n of 0
+/// or less gives an empty string, as in PostgreSQL. A result larger than
+/// `MAX_STRING_RESULT_BYTES` gives NULL. NULL in gives NULL. `n` must be INT or LONG.
 #[derive(Debug)]
 pub struct RepeatFunctionExecutor {
     str_executor: Box<dyn ExpressionExecutor>,
@@ -645,11 +761,10 @@ impl ExpressionExecutor for RepeatFunctionExecutor {
         match (&str_val, &n_val) {
             (AttributeValue::Null, _) | (_, AttributeValue::Null) => Some(AttributeValue::Null),
             (AttributeValue::String(s), n) => {
-                let count = match n {
-                    AttributeValue::Int(i) => *i as usize,
-                    AttributeValue::Long(l) => *l as usize,
-                    _ => return None,
-                };
+                let count = count_to_usize(to_count(n)?);
+                if !result_size_ok("repeat", s.len().checked_mul(count)) {
+                    return Some(AttributeValue::Null);
+                }
                 Some(AttributeValue::String(s.repeat(count)))
             }
             _ => None,
@@ -669,8 +784,8 @@ impl ExpressionExecutor for RepeatFunctionExecutor {
 }
 
 /// PositionFunctionExecutor implements position(substr, str). Returns the 1 based position
-/// of the first match, or 0 if not found, as in SQL. The position counts bytes, not
-/// characters. NULL in gives NULL.
+/// of the first match, or 0 if not found, as in SQL. The position counts characters, not
+/// bytes. NULL in gives NULL.
 #[derive(Debug)]
 pub struct PositionFunctionExecutor {
     substr_executor: Box<dyn ExpressionExecutor>,
@@ -697,11 +812,14 @@ impl ExpressionExecutor for PositionFunctionExecutor {
         match (&substr_val, &str_val) {
             (AttributeValue::Null, _) | (_, AttributeValue::Null) => Some(AttributeValue::Null),
             (AttributeValue::String(substr), AttributeValue::String(s)) => {
-                // Turn the 0 based byte offset into a 1 based position
-                match s.find(substr.as_str()) {
-                    Some(idx) => Some(AttributeValue::Int((idx + 1) as i32)),
-                    None => Some(AttributeValue::Int(0)),
-                }
+                // `find` gives a byte offset. Count the characters before it and add 1
+                // for a 1 based position.
+                let position = s
+                    .find(substr.as_str())
+                    .map_or(0, |idx| s[..idx].chars().count() + 1);
+                Some(AttributeValue::Int(
+                    i32::try_from(position).unwrap_or(i32::MAX),
+                ))
             }
             _ => None,
         }
@@ -776,11 +894,16 @@ impl ExpressionExecutor for ChrFunctionExecutor {
     fn execute(&self, event: Option<&dyn ComplexEvent>) -> Option<AttributeValue> {
         let code_val = self.code_executor.execute(event)?;
 
+        // A negative code, or one too big for u32, is not a code point. `as u32` would wrap
+        // it, so a LONG with valid low 32 bits would wrongly give a character.
         let code = match code_val {
             AttributeValue::Null => return Some(AttributeValue::Null),
-            AttributeValue::Int(i) => i as u32,
-            AttributeValue::Long(l) => l as u32,
+            AttributeValue::Int(i) => u32::try_from(i).ok(),
+            AttributeValue::Long(l) => u32::try_from(l).ok(),
             _ => return None,
+        };
+        let Some(code) = code else {
+            return Some(AttributeValue::Null);
         };
 
         match char::from_u32(code) {
@@ -801,8 +924,7 @@ impl ExpressionExecutor for ChrFunctionExecutor {
 }
 
 /// LpadFunctionExecutor implements lpad(str, len, pad). Pads the string on the left with
-/// `pad`, repeated as needed, up to `len` characters.
-/// A longer string is cut to `len` characters. An empty `pad` returns the string unchanged.
+/// `pad`, repeated as needed, up to `len` characters. See `pad_string` for the edge cases.
 /// NULL in any argument gives NULL.
 #[derive(Debug)]
 pub struct LpadFunctionExecutor {
@@ -842,37 +964,13 @@ impl ExpressionExecutor for LpadFunctionExecutor {
             AttributeValue::String(s) => s,
             _ => return None,
         };
-        let target_len = match len_val {
-            AttributeValue::Int(i) => i as usize,
-            AttributeValue::Long(l) => l as usize,
-            _ => return None,
-        };
+        let target_len = to_count(&len_val)?;
         let pad = match pad_val {
             AttributeValue::String(p) => p,
             _ => return None,
         };
 
-        if pad.is_empty() {
-            return Some(AttributeValue::String(s));
-        }
-
-        let current_len = s.chars().count();
-        if current_len >= target_len {
-            let truncated: String = s.chars().take(target_len).collect();
-            return Some(AttributeValue::String(truncated));
-        }
-
-        let pad_len = target_len - current_len;
-        let pad_chars: Vec<char> = pad.chars().collect();
-        let mut result = String::with_capacity(target_len);
-
-        // Cycle through the pad characters
-        for i in 0..pad_len {
-            result.push(pad_chars[i % pad_chars.len()]);
-        }
-        result.push_str(&s);
-
-        Some(AttributeValue::String(result))
+        Some(pad_string("lpad", s, target_len, &pad, true))
     }
 
     fn get_return_type(&self) -> ApiAttributeType {
@@ -889,8 +987,7 @@ impl ExpressionExecutor for LpadFunctionExecutor {
 }
 
 /// RpadFunctionExecutor implements rpad(str, len, pad). Pads the string on the right with
-/// `pad`, repeated as needed, up to `len` characters.
-/// A longer string is cut to `len` characters. An empty `pad` returns the string unchanged.
+/// `pad`, repeated as needed, up to `len` characters. See `pad_string` for the edge cases.
 /// NULL in any argument gives NULL.
 #[derive(Debug)]
 pub struct RpadFunctionExecutor {
@@ -930,36 +1027,13 @@ impl ExpressionExecutor for RpadFunctionExecutor {
             AttributeValue::String(s) => s,
             _ => return None,
         };
-        let target_len = match len_val {
-            AttributeValue::Int(i) => i as usize,
-            AttributeValue::Long(l) => l as usize,
-            _ => return None,
-        };
+        let target_len = to_count(&len_val)?;
         let pad = match pad_val {
             AttributeValue::String(p) => p,
             _ => return None,
         };
 
-        if pad.is_empty() {
-            return Some(AttributeValue::String(s));
-        }
-
-        let current_len = s.chars().count();
-        if current_len >= target_len {
-            let truncated: String = s.chars().take(target_len).collect();
-            return Some(AttributeValue::String(truncated));
-        }
-
-        let pad_len = target_len - current_len;
-        let pad_chars: Vec<char> = pad.chars().collect();
-        let mut result = s.clone();
-
-        // Cycle through the pad characters
-        for i in 0..pad_len {
-            result.push(pad_chars[i % pad_chars.len()]);
-        }
-
-        Some(AttributeValue::String(result))
+        Some(pad_string("rpad", s, target_len, &pad, false))
     }
 
     fn get_return_type(&self) -> ApiAttributeType {
