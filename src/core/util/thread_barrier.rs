@@ -20,7 +20,8 @@ use std::sync::{Condvar, Mutex};
 
 /// Gate that can stop threads from entering, like the Java ThreadBarrier.
 ///
-/// Threads call `enter` and `exit` around their work. While locked, `enter` blocks.
+/// Threads hold the guard from `enter_guard` around their work. While the barrier is
+/// locked, `enter_guard` blocks.
 /// Locking does not wait for threads already inside, so callers check
 /// `get_active_threads` for that.
 #[derive(Debug)]
@@ -39,8 +40,9 @@ impl ThreadBarrier {
         }
     }
 
-    /// Blocks while the barrier is locked, then counts this thread as active.
-    pub fn enter(&self) {
+    /// Blocks while the barrier is locked, then counts this thread as active. Private so
+    /// callers use `enter_guard`, which cannot forget the matching `exit`.
+    fn enter(&self) {
         let mut locked = self.locked.lock().unwrap();
         while *locked {
             locked = self.cvar.wait(locked).unwrap();
@@ -48,9 +50,18 @@ impl ThreadBarrier {
         self.counter.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Counts this thread as no longer active. Call once per `enter`.
-    pub fn exit(&self) {
+    /// Counts this thread as no longer active. Called once per `enter`, by
+    /// `BarrierGuard::drop`.
+    fn exit(&self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Blocks while the barrier is locked, then counts this thread as active until the
+    /// returned guard is dropped. The count goes back down even on an early return or a
+    /// panic, so `restore_revision`, which waits for the count to reach 0, cannot hang.
+    pub fn enter_guard(&self) -> BarrierGuard<'_> {
+        self.enter();
+        BarrierGuard { barrier: self }
     }
 
     /// Number of active threads inside the barrier.
@@ -75,5 +86,47 @@ impl ThreadBarrier {
 impl Default for ThreadBarrier {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Counts a thread as active inside a `ThreadBarrier` until dropped. Made by
+/// `ThreadBarrier::enter_guard`.
+#[must_use = "the thread leaves the barrier as soon as the guard is dropped"]
+#[derive(Debug)]
+pub struct BarrierGuard<'a> {
+    barrier: &'a ThreadBarrier,
+}
+
+impl Drop for BarrierGuard<'_> {
+    fn drop(&mut self) {
+        self.barrier.exit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_exits_on_early_return() {
+        fn fails(barrier: &ThreadBarrier) -> Result<(), String> {
+            let _guard = barrier.enter_guard();
+            assert_eq!(barrier.get_active_threads(), 1);
+            Err("early return".to_string())
+        }
+        let barrier = ThreadBarrier::new();
+        assert!(fails(&barrier).is_err());
+        assert_eq!(barrier.get_active_threads(), 0);
+    }
+
+    #[test]
+    fn guard_exits_on_panic() {
+        let barrier = ThreadBarrier::new();
+        let result = std::panic::catch_unwind(|| {
+            let _guard = barrier.enter_guard();
+            panic!("boom");
+        });
+        assert!(result.is_err());
+        assert_eq!(barrier.get_active_threads(), 0);
     }
 }

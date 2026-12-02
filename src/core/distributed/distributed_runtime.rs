@@ -212,7 +212,9 @@ impl DistributedRuntime {
         match self.config.mode {
             RuntimeMode::SingleNode => {
                 if let Some(handler) = self.get_input_handler(stream_id) {
-                    let handler = handler.lock().unwrap();
+                    let handler = handler.lock().map_err(|_| DistributedError::NetworkError {
+                        message: format!("Input handler lock for {stream_id} is poisoned"),
+                    })?;
                     handler
                         .send_single_event(event)
                         .map_err(|e| DistributedError::NetworkError {
@@ -242,7 +244,9 @@ impl DistributedRuntime {
         match self.config.mode {
             RuntimeMode::SingleNode => {
                 if let Some(handler) = self.get_input_handler(stream_id) {
-                    let handler = handler.lock().unwrap();
+                    let handler = handler.lock().map_err(|_| DistributedError::NetworkError {
+                        message: format!("Input handler lock for {stream_id} is poisoned"),
+                    })?;
                     handler.send_multiple_events(events).map_err(|e| {
                         DistributedError::NetworkError {
                             message: format!("Failed to send batch: {}", e),

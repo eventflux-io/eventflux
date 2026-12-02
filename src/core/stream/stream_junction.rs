@@ -27,6 +27,7 @@ use crate::core::event::event::Event;
 use crate::core::event::stream::StreamEvent;
 use crate::core::exception::EventFluxError;
 use crate::core::query::processor::Processor;
+use crate::core::stream::error_router::{process_guarded, ErrorRouter};
 use crate::core::stream::input::input_handler::InputProcessor;
 use crate::core::util::executor_service::{ExecutorService, TaskTracker};
 use crate::core::util::pipeline::{
@@ -166,7 +167,6 @@ pub struct StreamJunction {
     // Identity
     pub stream_id: String,
     stream_definition: Arc<StreamDefinition>,
-    eventflux_app_context: Arc<EventFluxAppContext>,
 
     // Event pipeline
     event_pipeline: Arc<EventPipeline>,
@@ -181,14 +181,14 @@ pub struct StreamJunction {
     // Configuration
     is_async: bool,
     buffer_size: usize,
-    on_error_action: OnErrorAction,
 
     // Start and stop state
     started: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 
-    // Junction for the fault stream, if any
-    fault_stream_junction: Option<Arc<Mutex<StreamJunction>>>,
+    // Where failed sends and failed subscriber runs are reported. Holds the
+    // OnErrorAction and the fault stream junction, if any.
+    error_router: Arc<ErrorRouter>,
 
     // Counters
     events_processed: Arc<CachePadded<AtomicU64>>,
@@ -228,7 +228,7 @@ impl Debug for StreamJunction {
                 "events_dropped",
                 &self.events_dropped.load(Ordering::Relaxed),
             )
-            .field("on_error_action", &self.on_error_action)
+            .field("on_error_action", &self.error_router.action())
             .finish()
     }
 }
@@ -416,19 +416,23 @@ impl StreamJunction {
 
         let event_pool = Arc::new(EventPool::new(buffer_size * 2));
 
+        let error_router = Arc::new(ErrorRouter::new(
+            stream_id.clone(),
+            eventflux_app_context,
+            fault_stream_junction,
+        ));
+
         let junction = Self {
             stream_id,
             stream_definition,
-            eventflux_app_context,
             event_pipeline,
             _event_pool: event_pool,
             subscribers: Arc::new(RwLock::new(Vec::new())),
             is_async,
             buffer_size,
-            on_error_action: OnErrorAction::default(),
             started: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
-            fault_stream_junction,
+            error_router,
             events_processed: Arc::new(CachePadded::new(AtomicU64::new(0))),
             events_dropped: Arc::new(CachePadded::new(AtomicU64::new(0))),
             processing_errors: Arc::new(CachePadded::new(AtomicU64::new(0))),
@@ -496,9 +500,10 @@ impl StreamJunction {
         );
     }
 
-    /// Sets what to do with a failed event
+    /// Sets what to do with a failed event. Also reaches async consumer threads that are
+    /// already running.
     pub fn set_on_error_action(&mut self, action: OnErrorAction) {
-        self.on_error_action = action;
+        self.error_router.set_action(action);
     }
 
     /// Starts processing events.
@@ -974,6 +979,7 @@ impl StreamJunction {
         let subscribers = Arc::clone(&self.subscribers);
         let pipeline = Arc::clone(&self.event_pipeline);
         let error_counter = Arc::clone(&self.processing_errors);
+        let error_router = Arc::clone(&self.error_router);
         let events_processed = Arc::clone(&self.events_processed);
         let executor_service = Arc::clone(&self.executor_service);
         let dispatch_tracker = Arc::clone(&self.dispatch_tracker);
@@ -1004,6 +1010,7 @@ impl StreamJunction {
             let subscribers_clone = Arc::clone(&subscribers);
             let pipeline_clone = Arc::clone(&pipeline);
             let error_counter_clone = Arc::clone(&error_counter);
+            let error_router_clone = Arc::clone(&error_router);
             let events_processed_clone = Arc::clone(&events_processed);
             let executor_service_clone = Arc::clone(&executor_service);
             let dispatch_tracker_clone = Arc::clone(&dispatch_tracker);
@@ -1040,41 +1047,37 @@ impl StreamJunction {
 
                     // Each subscriber gets its own copy of the event
                     for subscriber in subs.iter() {
-                        let event_for_sub = Some(crate::core::event::complex_event::clone_event_chain(
-                            boxed_event.as_ref(),
-                        ));
+                        let event_for_sub =
+                            Some(crate::core::event::complex_event::clone_event_chain(
+                                boxed_event.as_ref(),
+                            ));
 
                         if use_inline_processing {
                             // pool_size == 1, so run the subscriber on this
                             // consumer thread. The idle check still holds,
                             // since this work finishes before the event counts
-                            // as consumed.
-                            match subscriber.lock() {
-                                Ok(processor) => {
-                                    processor.process(event_for_sub);
-                                }
-                                Err(_) => {
-                                    error_counter_clone.fetch_add(1, Ordering::Relaxed);
-                                    log::error!("[{}] Consumer {} failed to lock subscriber processor", stream_id_clone, consumer_id);
-                                }
+                            // as consumed. A panic is caught, so the consumer
+                            // thread lives on and the event is still counted.
+                            if let Err(e) = process_guarded(subscriber, event_for_sub) {
+                                error_counter_clone.fetch_add(1, Ordering::Relaxed);
+                                error_router_clone.route_processing_failure(&format!(
+                                    "consumer {consumer_id}: {e}"
+                                ));
                             }
                         } else {
                             // Several pool threads, so hand the work to the pool
                             // and do not block the consumer
                             let subscriber_clone = Arc::clone(subscriber);
-                            let stream_id_clone2 = stream_id_clone.clone();
                             let executor_clone = Arc::clone(&executor_service_clone);
                             let error_counter_clone2 = Arc::clone(&error_counter_clone);
+                            let error_router_clone2 = Arc::clone(&error_router_clone);
 
                             // Tracked so the shutdown drain can wait for
                             // subscriber work still running (see is_quiescent()).
-                            executor_clone.execute_tracked(&dispatch_tracker_clone, move || match subscriber_clone.lock() {
-                                Ok(processor) => {
-                                    processor.process(event_for_sub);
-                                }
-                                Err(_) => {
+                            executor_clone.execute_tracked(&dispatch_tracker_clone, move || {
+                                if let Err(e) = process_guarded(&subscriber_clone, event_for_sub) {
                                     error_counter_clone2.fetch_add(1, Ordering::Relaxed);
-                                    log::error!("[{stream_id_clone2}] Failed to lock subscriber processor");
+                                    error_router_clone2.route_processing_failure(&e);
                                 }
                             });
                         }
@@ -1119,10 +1122,15 @@ impl StreamJunction {
     /// Hands an event chain straight to every subscriber on this thread (sync
     /// mode). Counts one processed event per call, even for a chain.
     ///
+    /// A subscriber that panics or has a poisoned lock is reported through
+    /// `on_error_action` and counted in `processing_errors`, and the other
+    /// subscribers still get the event. As in Siddhi, the sender is not told:
+    /// an error here would make a source retry or dead letter an event that
+    /// the other subscribers already processed.
+    ///
     /// # Errors
     ///
-    /// Returns `SendError` when a subscriber lock is poisoned. Subscribers
-    /// after it in the list do not get the event.
+    /// Never returns an error today. The `Result` is kept for callers.
     fn dispatch_to_subscribers_sync(
         &self,
         event: Box<dyn ComplexEvent>,
@@ -1142,31 +1150,15 @@ impl StreamJunction {
                 event.as_ref(),
             ));
 
-            match subscriber.lock() {
-                Ok(processor) => {
-                    processor.process(event_for_sub);
-                }
-                Err(_) => {
-                    self.processing_errors.fetch_add(1, Ordering::Relaxed);
-                    return Err(EventFluxError::SendError {
-                        message: "Failed to lock subscriber processor".to_string(),
-                    });
-                }
+            if let Err(e) = process_guarded(subscriber, event_for_sub) {
+                self.report_subscriber_failure(&e);
             }
         }
 
         // The last subscriber gets the original, which saves one copy
         if let Some(last_subscriber) = subs.last() {
-            match last_subscriber.lock() {
-                Ok(processor) => {
-                    processor.process(Some(event));
-                }
-                Err(_) => {
-                    self.processing_errors.fetch_add(1, Ordering::Relaxed);
-                    return Err(EventFluxError::SendError {
-                        message: "Failed to lock subscriber processor".to_string(),
-                    });
-                }
+            if let Err(e) = process_guarded(last_subscriber, Some(event)) {
+                self.report_subscriber_failure(&e);
             }
         }
 
@@ -1219,59 +1211,17 @@ impl StreamJunction {
         head
     }
 
+    /// Counts and reports a subscriber that failed on an event, as set by
+    /// `on_error_action`. See `ErrorRouter::route`.
+    fn report_subscriber_failure(&self, message: &str) {
+        self.processing_errors.fetch_add(1, Ordering::Relaxed);
+        self.error_router.route_processing_failure(message);
+    }
+
     /// Reports a send that failed (full pipeline or shutdown) as set by
-    /// `on_error_action`. LOG warns, DROP does nothing, STREAM sends a
-    /// (stream id, message) event to the fault stream, and STORE saves the
-    /// error in the app's error store. STREAM and STORE only warn when that
-    /// target is not set up.
+    /// `on_error_action`. See `ErrorRouter::route`.
     fn handle_backpressure_error(&self, message: &str) {
-        match self.on_error_action {
-            OnErrorAction::LOG => {
-                log::warn!("[{}] Backpressure: {}", self.stream_id, message);
-            }
-            OnErrorAction::DROP => {
-                // Do nothing
-            }
-            OnErrorAction::STREAM => {
-                if let Some(fault_junction) = &self.fault_stream_junction {
-                    // The error event is timestamped now. Its send result is ignored.
-                    let error_event = Event::new_with_data(
-                        chrono::Utc::now().timestamp_millis(),
-                        vec![
-                            crate::core::event::value::AttributeValue::String(
-                                self.stream_id.clone(),
-                            ),
-                            crate::core::event::value::AttributeValue::String(message.to_string()),
-                        ],
-                    );
-                    let _ = fault_junction.lock().unwrap().send_event(error_event);
-                } else {
-                    log::warn!(
-                        "[{}] Fault stream not configured: {}",
-                        self.stream_id,
-                        message
-                    );
-                }
-            }
-            OnErrorAction::STORE => {
-                if let Some(store) = self
-                    .eventflux_app_context
-                    .get_eventflux_context()
-                    .get_error_store()
-                {
-                    let error = EventFluxError::SendError {
-                        message: message.to_string(),
-                    };
-                    store.store(&self.stream_id, error);
-                } else {
-                    log::warn!(
-                        "[{}] Error store not configured: {}",
-                        self.stream_id,
-                        message
-                    );
-                }
-            }
-        }
+        self.error_router.route_backpressure(message);
     }
 
     /// Returns a snapshot of the junction and pipeline metrics
@@ -1615,6 +1565,189 @@ mod tests {
         junction.subscribe(processor.clone() as Arc<Mutex<dyn Processor>>);
 
         (junction, processor)
+    }
+
+    /// Processor for panic tests. Records each event, panics on `panic_on`, and passes
+    /// the chunk to `next` the way real processors do, with `next.lock().unwrap()`. A
+    /// panic in `next` therefore poisons `next`'s lock, as it would in a real query.
+    #[derive(Debug)]
+    struct ChainProcessor {
+        events: Arc<Mutex<Vec<i32>>>,
+        panic_on: Option<i32>,
+        next: Option<Arc<Mutex<dyn Processor>>>,
+    }
+
+    impl Processor for ChainProcessor {
+        fn process(&self, chunk: Option<Box<dyn ComplexEvent>>) {
+            let mut current = chunk.as_deref();
+            while let Some(ce) = current {
+                if let Some(se) = ce.as_any().downcast_ref::<StreamEvent>() {
+                    if let Some(AttributeValue::Int(v)) = se.before_window_data.first() {
+                        assert!(Some(*v) != self.panic_on, "test panic on {v}");
+                        self.events.lock().unwrap().push(*v);
+                    }
+                }
+                current = ce.get_next();
+            }
+            if let Some(next) = &self.next {
+                next.lock().unwrap().process(chunk);
+            }
+        }
+
+        fn next_processor(&self) -> Option<Arc<Mutex<dyn Processor>>> {
+            self.next.clone()
+        }
+
+        fn set_next_processor(&mut self, n: Option<Arc<Mutex<dyn Processor>>>) {
+            self.next = n;
+        }
+
+        fn clone_processor(
+            &self,
+            _c: &Arc<crate::core::config::eventflux_query_context::EventFluxQueryContext>,
+        ) -> Box<dyn Processor> {
+            unimplemented!("not used in these tests")
+        }
+
+        fn get_eventflux_app_context(&self) -> Arc<EventFluxAppContext> {
+            TestProcessor::new(String::new()).get_eventflux_app_context()
+        }
+
+        fn get_eventflux_query_context(
+            &self,
+        ) -> Arc<crate::core::config::eventflux_query_context::EventFluxQueryContext> {
+            TestProcessor::new(String::new()).get_eventflux_query_context()
+        }
+
+        fn get_processing_mode(&self) -> crate::core::query::processor::ProcessingMode {
+            crate::core::query::processor::ProcessingMode::DEFAULT
+        }
+
+        fn is_stateful(&self) -> bool {
+            false
+        }
+    }
+
+    /// Builds a junction whose app context has an in memory error store, and subscribes
+    /// a two processor chain whose tail panics on -1. Returns the junction, the error
+    /// store, and the values the tail recorded.
+    fn setup_panicking_chain(
+        is_async: bool,
+    ) -> (
+        StreamJunction,
+        Arc<crate::core::stream::output::error_store::InMemoryErrorStore>,
+        Arc<Mutex<Vec<i32>>>,
+    ) {
+        let store = Arc::new(crate::core::stream::output::error_store::InMemoryErrorStore::new());
+        let mut eventflux_context = EventFluxContext::new();
+        eventflux_context.set_error_store(store.clone());
+        let app_ctx = EventFluxAppContext::new(
+            Arc::new(eventflux_context),
+            "TestApp".to_string(),
+            Arc::new(EventFluxApp::new("TestApp".to_string())),
+            String::new(),
+        );
+        let stream_def = Arc::new(
+            StreamDefinition::new("TestStream".to_string())
+                .attribute("id".to_string(), AttrType::INT),
+        );
+        let mut junction = StreamJunction::new(
+            "TestStream".to_string(),
+            stream_def,
+            Arc::new(app_ctx),
+            4096,
+            is_async,
+            None,
+        )
+        .unwrap();
+        junction.set_on_error_action(OnErrorAction::STORE);
+
+        let tail_events = Arc::new(Mutex::new(Vec::new()));
+        let tail: Arc<Mutex<dyn Processor>> = Arc::new(Mutex::new(ChainProcessor {
+            events: Arc::clone(&tail_events),
+            panic_on: Some(-1),
+            next: None,
+        }));
+        let head: Arc<Mutex<dyn Processor>> = Arc::new(Mutex::new(ChainProcessor {
+            events: Arc::new(Mutex::new(Vec::new())),
+            panic_on: None,
+            next: Some(tail),
+        }));
+        junction.subscribe(head);
+        (junction, store, tail_events)
+    }
+
+    #[test]
+    fn test_sync_junction_contains_subscriber_panic() {
+        let (junction, store, tail_events) = setup_panicking_chain(false);
+        let other = Arc::new(Mutex::new(TestProcessor::new("Other".to_string())));
+        junction.subscribe(other.clone() as Arc<Mutex<dyn Processor>>);
+        junction.start_processing().unwrap();
+
+        for v in [1, -1, 2] {
+            // The panic is reported through on_error_action, not to the sender
+            junction
+                .send_event(Event::new_with_data(0, vec![AttributeValue::Int(v)]))
+                .unwrap();
+        }
+
+        // The chain recovers: its tail lock was poisoned by the panic and is cleared
+        assert_eq!(*tail_events.lock().unwrap(), vec![1, 2]);
+        // The other subscriber gets every event, including the one that panicked
+        assert_eq!(other.lock().unwrap().get_events().len(), 3);
+
+        let errors = store.errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "TestStream");
+        assert!(errors[0].1.contains("test panic on -1"), "{errors:?}");
+        assert_eq!(junction.get_performance_metrics().processing_errors, 1);
+    }
+
+    #[test]
+    fn test_async_junction_contains_subscriber_panic() {
+        let (junction, store, tail_events) = setup_panicking_chain(true);
+
+        for v in [1, -1, 2] {
+            junction
+                .send_event(Event::new_with_data(0, vec![AttributeValue::Int(v)]))
+                .unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tail_events.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut seen = tail_events.lock().unwrap().clone();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![1, 2]);
+        assert_eq!(store.errors().len(), 1);
+        assert_eq!(junction.get_performance_metrics().processing_errors, 1);
+    }
+
+    #[test]
+    fn test_sync_junction_survives_poisoned_subscriber_lock() {
+        let (junction, processor) = setup_junction(false);
+        let poisoned = Arc::new(Mutex::new(TestProcessor::new("Poisoned".to_string())));
+        let p = Arc::clone(&poisoned);
+        let _ = thread::spawn(move || {
+            let _guard = p.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(poisoned.is_poisoned());
+        // Subscribed first, so the old code returned early and skipped `processor`
+        {
+            let mut subs = junction.subscribers.write().unwrap();
+            subs.insert(0, poisoned as Arc<Mutex<dyn Processor>>);
+        }
+        junction.start_processing().unwrap();
+
+        junction
+            .send_event(Event::new_with_data(0, vec![AttributeValue::Int(7)]))
+            .unwrap();
+
+        assert_eq!(processor.lock().unwrap().get_events().len(), 1);
+        assert_eq!(junction.get_performance_metrics().processing_errors, 1);
     }
 
     #[test]

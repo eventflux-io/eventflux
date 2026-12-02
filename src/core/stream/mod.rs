@@ -16,6 +16,7 @@
  */
 
 pub mod connector_util;
+pub(crate) mod error_router;
 pub mod handler;
 #[cfg(feature = "http")]
 pub mod http_common;

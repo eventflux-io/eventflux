@@ -317,13 +317,19 @@ impl SourceCallback for SourceCallbackAdapter {
     fn on_data(&self, data: &[u8]) -> Result<(), EventFluxError> {
         // A parse error is returned to the source instead of dropping the data.
         // A send error stops at the failing event, so earlier events in the
-        // batch are already delivered.
-        let events = self.mapper.lock().unwrap().map(data)?;
+        // batch are already delivered. A poisoned lock is returned as an error
+        // that cannot be retried, so the source's error strategy handles it
+        // instead of the source worker panicking.
+        let events = self
+            .mapper
+            .lock()
+            .map_err(|_| EventFluxError::app_runtime("Source mapper lock is poisoned"))?
+            .map(data)?;
 
         for event in events.iter() {
             self.handler
                 .lock()
-                .unwrap()
+                .map_err(|_| EventFluxError::app_runtime("Input handler lock is poisoned"))?
                 .send_single_event(event.clone())
                 .map_err(|e| {
                     log::error!("[SourceCallbackAdapter] Failed to send event: {}", e);
@@ -394,6 +400,98 @@ mod tests {
 
         // Must log and return, not pass the panic on
         join_with_timeout(handle, Duration::from_secs(5), "TestSource");
+    }
+
+    // =========================================================================
+    // SourceCallbackAdapter Tests
+    // =========================================================================
+
+    type SharedMapper = Arc<Mutex<Box<dyn SourceMapper>>>;
+
+    /// Builds an adapter that feeds a sync junction, with a passthrough mapper. Also
+    /// returns the mapper and input handler it locks.
+    fn adapter() -> (
+        SourceCallbackAdapter,
+        SharedMapper,
+        Arc<Mutex<InputHandler>>,
+    ) {
+        use crate::core::config::eventflux_app_context::EventFluxAppContext;
+        use crate::core::config::eventflux_context::EventFluxContext;
+        use crate::core::stream::input::mapper::PassthroughMapper;
+        use crate::core::stream::StreamJunction;
+        use crate::query_api::definition::attribute::Type as AttrType;
+        use crate::query_api::definition::StreamDefinition;
+        use crate::query_api::eventflux_app::EventFluxApp;
+
+        let app_ctx = Arc::new(EventFluxAppContext::new(
+            Arc::new(EventFluxContext::new()),
+            "Test".to_string(),
+            Arc::new(EventFluxApp::new("TestApp".to_string())),
+            String::new(),
+        ));
+        let stream_def = Arc::new(
+            StreamDefinition::new("S".to_string()).attribute("v".to_string(), AttrType::INT),
+        );
+        let junction = Arc::new(Mutex::new(
+            StreamJunction::new(
+                "S".to_string(),
+                stream_def,
+                Arc::clone(&app_ctx),
+                64,
+                false,
+                None,
+            )
+            .unwrap(),
+        ));
+        let publisher = StreamJunction::construct_publisher(junction);
+        let handler = Arc::new(Mutex::new(InputHandler::new(
+            "S".to_string(),
+            0,
+            Arc::new(Mutex::new(publisher)),
+            app_ctx,
+        )));
+        let mapper: SharedMapper = Arc::new(Mutex::new(Box::new(PassthroughMapper::new())));
+        let adapter = SourceCallbackAdapter::new(Arc::clone(&mapper), Arc::clone(&handler));
+        (adapter, mapper, handler)
+    }
+
+    fn poison<T: ?Sized + Send + 'static>(lock: &Arc<Mutex<T>>) {
+        let lock = Arc::clone(lock);
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+    }
+
+    fn one_event_bytes() -> Vec<u8> {
+        use crate::core::event::event::Event;
+        use crate::core::event::value::AttributeValue;
+        let events = vec![Event::new_with_data(0, vec![AttributeValue::Int(1)])];
+        crate::core::util::serialization::to_bytes(&events).unwrap()
+    }
+
+    #[test]
+    fn test_adapter_delivers_event() {
+        let (adapter, _mapper, _handler) = adapter();
+        adapter.on_data(&one_event_bytes()).unwrap();
+    }
+
+    #[test]
+    fn test_adapter_returns_error_on_poisoned_handler() {
+        let (adapter, _mapper, handler) = adapter();
+        poison(&handler);
+        // Used to panic, which killed the source worker on every later record
+        let err = adapter.on_data(&one_event_bytes()).unwrap_err();
+        assert!(!err.is_retriable(), "{err}");
+    }
+
+    #[test]
+    fn test_adapter_returns_error_on_poisoned_mapper() {
+        let (adapter, mapper, _handler) = adapter();
+        poison(&mapper);
+        let err = adapter.on_data(&one_event_bytes()).unwrap_err();
+        assert!(!err.is_retriable(), "{err}");
     }
 
     // =========================================================================

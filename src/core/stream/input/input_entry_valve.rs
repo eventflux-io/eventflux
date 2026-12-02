@@ -45,25 +45,19 @@ impl InputProcessor for InputEntryValve {
         data: Vec<crate::core::event::value::AttributeValue>,
         stream_index: usize,
     ) -> Result<(), String> {
-        self.barrier.enter();
-        let res = self
-            .input_processor
+        let _guard = self.barrier.enter_guard();
+        self.input_processor
             .lock()
             .map_err(|_| "processor mutex poisoned".to_string())?
-            .send_event_with_data(timestamp, data, stream_index);
-        self.barrier.exit();
-        res
+            .send_event_with_data(timestamp, data, stream_index)
     }
 
     fn send_single_event(&mut self, event: Event, stream_index: usize) -> Result<(), String> {
-        self.barrier.enter();
-        let res = self
-            .input_processor
+        let _guard = self.barrier.enter_guard();
+        self.input_processor
             .lock()
             .map_err(|_| "processor mutex poisoned".to_string())?
-            .send_single_event(event, stream_index);
-        self.barrier.exit();
-        res
+            .send_single_event(event, stream_index)
     }
 
     fn send_multiple_events(
@@ -71,13 +65,10 @@ impl InputProcessor for InputEntryValve {
         events: Vec<Event>,
         stream_index: usize,
     ) -> Result<(), String> {
-        self.barrier.enter();
-        let res = self
-            .input_processor
+        let _guard = self.barrier.enter_guard();
+        self.input_processor
             .lock()
             .map_err(|_| "processor mutex poisoned".to_string())?
-            .send_multiple_events(events, stream_index);
-        self.barrier.exit();
-        res
+            .send_multiple_events(events, stream_index)
     }
 }
