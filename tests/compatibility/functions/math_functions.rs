@@ -43,6 +43,37 @@ async fn function_test_abs() {
     assert_eq!(out[1][0], AttributeValue::Int(5));
 }
 
+/// abs of the smallest INT or BIGINT does not fit the type. It used to panic and now
+/// gives NULL.
+#[tokio::test]
+async fn function_test_abs_min_value_gives_null() {
+    let app = "\
+        CREATE STREAM inputStream (i INT, l BIGINT);\n\
+        CREATE STREAM outputStream (absI INT, absL BIGINT);\n\
+        INSERT INTO outputStream\n\
+        SELECT abs(i) AS absI, abs(l) AS absL FROM inputStream;\n";
+    let runner = AppRunner::new(app, "outputStream").await;
+    runner.send(
+        "inputStream",
+        vec![
+            AttributeValue::Int(i32::MIN),
+            AttributeValue::Long(i64::MIN),
+        ],
+    );
+    runner.send(
+        "inputStream",
+        vec![AttributeValue::Int(-7), AttributeValue::Long(-8)],
+    );
+    let out = runner.shutdown();
+    assert_eq!(
+        out,
+        vec![
+            vec![AttributeValue::Null, AttributeValue::Null],
+            vec![AttributeValue::Int(7), AttributeValue::Long(8)],
+        ]
+    );
+}
+
 /// round
 /// Reference: FunctionTestCase.java
 #[tokio::test]

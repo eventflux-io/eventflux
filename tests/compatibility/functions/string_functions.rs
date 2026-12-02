@@ -1127,3 +1127,236 @@ async fn function_test_rpad_empty_string() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0][0], AttributeValue::String("xxxxx".to_string()));
 }
+
+// ============================================================================
+// NON ASCII TEXT, NEGATIVE COUNTS AND SIZE LIMIT (issue #228)
+// ============================================================================
+
+/// Runs `SELECT <select> FROM inputStream` with one STRING column `t` and one INT column
+/// `n`, sends one event, and returns the output columns of the single output event.
+async fn select_one(select: &str, out_cols: &str, t: &str, n: i32) -> Vec<AttributeValue> {
+    let app = format!(
+        "CREATE STREAM inputStream (t STRING, n INT);\n\
+         CREATE STREAM outputStream ({out_cols});\n\
+         INSERT INTO outputStream\n\
+         SELECT {select} FROM inputStream;\n"
+    );
+    let runner = AppRunner::new(&app, "outputStream").await;
+    runner.send(
+        "inputStream",
+        vec![
+            AttributeValue::String(t.to_string()),
+            AttributeValue::Int(n),
+        ],
+    );
+    let mut out = runner.shutdown();
+    assert_eq!(out.len(), 1, "expected one output event for `{select}`");
+    out.remove(0)
+}
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::String(v.to_string())
+}
+
+#[tokio::test]
+async fn substring_counts_characters_not_bytes() {
+    let out = select_one(
+        "substring(t, 2, 1) AS a, substr(t, 2) AS b, SUBSTRING(t FROM 1 FOR 2) AS c",
+        "a STRING, b STRING, c STRING",
+        "héllo",
+        0,
+    )
+    .await;
+    assert_eq!(out, vec![s("é"), s("éllo"), s("hé")]);
+}
+
+#[tokio::test]
+async fn substring_handles_emoji() {
+    let out = select_one("substring(t, 2, 2) AS a", "a STRING", "a😀b😀c", 0).await;
+    assert_eq!(out, vec![s("😀b")]);
+}
+
+#[tokio::test]
+async fn substring_negative_length_gives_null() {
+    let out = select_one("substring(t, 2, n) AS a", "a STRING", "hello", -1).await;
+    assert_eq!(out, vec![AttributeValue::Null]);
+}
+
+#[tokio::test]
+async fn substring_start_before_first_char_is_clamped() {
+    // A start before the first character moves to it and keeps the full length, as
+    // function_test_substring_indices also checks
+    let out = select_one(
+        "SUBSTRING(t FROM 0 FOR 3) AS a, substring(t, -5, 3) AS b, substring(t, 9, 2) AS c",
+        "a STRING, b STRING, c STRING",
+        "hello",
+        0,
+    )
+    .await;
+    assert_eq!(out, vec![s("hel"), s("hel"), s("")]);
+}
+
+#[tokio::test]
+async fn substring_large_length_and_start_do_not_overflow() {
+    let out = select_one(
+        "substring(t, 2, n) AS a, substring(t, n, 2) AS b",
+        "a STRING, b STRING",
+        "hello",
+        i32::MAX,
+    )
+    .await;
+    assert_eq!(out, vec![s("ello"), s("")]);
+}
+
+#[tokio::test]
+async fn position_and_length_count_characters() {
+    let out = select_one(
+        "position('l', t) AS p, length(t) AS len",
+        "p INT, len INT",
+        "héllo",
+        0,
+    )
+    .await;
+    assert_eq!(out, vec![AttributeValue::Int(3), AttributeValue::Int(5)]);
+}
+
+#[tokio::test]
+async fn left_and_right_with_negative_count_follow_postgres() {
+    let out = select_one(
+        "left(t, n) AS l, right(t, n) AS r",
+        "l STRING, r STRING",
+        "hello",
+        -2,
+    )
+    .await;
+    assert_eq!(out, vec![s("hel"), s("llo")]);
+}
+
+#[tokio::test]
+async fn left_and_right_with_count_past_length() {
+    let out = select_one(
+        "left(t, n) AS l, right(t, n) AS r",
+        "l STRING, r STRING",
+        "héllo",
+        -9,
+    )
+    .await;
+    assert_eq!(out, vec![s(""), s("")]);
+}
+
+#[tokio::test]
+async fn repeat_lpad_rpad_negative_count_give_empty_string() {
+    let out = select_one(
+        "repeat(t, n) AS a, lpad(t, n, 'x') AS b, rpad(t, n, 'x') AS c",
+        "a STRING, b STRING, c STRING",
+        "hello",
+        -1,
+    )
+    .await;
+    assert_eq!(out, vec![s(""), s(""), s("")]);
+}
+
+#[tokio::test]
+async fn lpad_rpad_pad_with_multibyte_characters() {
+    let out = select_one(
+        "lpad(t, 5, 'é') AS a, rpad(t, 4, '😀') AS b, lpad(t, 2, 'x') AS c",
+        "a STRING, b STRING, c STRING",
+        "hé",
+        0,
+    )
+    .await;
+    assert_eq!(out, vec![s("éééhé"), s("hé😀😀"), s("hé")]);
+}
+
+#[tokio::test]
+async fn repeat_lpad_rpad_over_size_limit_give_null() {
+    // 'hello' repeated i32::MAX times, or padded to i32::MAX characters, would need
+    // gigabytes. The result is NULL instead.
+    let out = select_one(
+        "repeat(t, n) AS a, lpad(t, n, 'x') AS b, rpad(t, n, 'x') AS c",
+        "a STRING, b STRING, c STRING",
+        "hello",
+        i32::MAX,
+    )
+    .await;
+    assert_eq!(
+        out,
+        vec![
+            AttributeValue::Null,
+            AttributeValue::Null,
+            AttributeValue::Null
+        ]
+    );
+}
+
+#[tokio::test]
+async fn repeat_below_size_limit_still_works() {
+    let out = select_one("length(repeat(t, n)) AS a", "a INT", "x", 1_000_000).await;
+    assert_eq!(out, vec![AttributeValue::Int(1_000_000)]);
+}
+
+#[tokio::test]
+async fn lpad_rpad_with_empty_pad_do_not_pad() {
+    // Nothing to pad with, so a shorter string comes back unchanged. Without the
+    // empty pad check this would divide by zero.
+    let out = select_one(
+        "lpad(t, 5, '') AS a, rpad(t, 5, '') AS b",
+        "a STRING, b STRING",
+        "hi",
+        0,
+    )
+    .await;
+    assert_eq!(out, vec![s("hi"), s("hi")]);
+}
+
+#[tokio::test]
+async fn lpad_rpad_with_empty_pad_still_cut_longer_string() {
+    // As in PostgreSQL, the cut to the target length comes before the empty pad check
+    let out = select_one(
+        "lpad(t, 3, '') AS a, rpad(t, 3, '') AS b",
+        "a STRING, b STRING",
+        "hello",
+        0,
+    )
+    .await;
+    assert_eq!(out, vec![s("hel"), s("hel")]);
+}
+
+#[tokio::test]
+async fn chr_with_code_out_of_u32_range_gives_null() {
+    // 2^32 + 65 has the low 32 bits of 'A'. It used to wrap to 'A'.
+    let app = "\
+        CREATE STREAM inputStream (code BIGINT);\n\
+        CREATE STREAM outputStream (c STRING);\n\
+        INSERT INTO outputStream\n\
+        SELECT chr(code) AS c FROM inputStream;\n";
+    let runner = AppRunner::new(app, "outputStream").await;
+    for code in [(1_i64 << 32) + 65, -1, 65] {
+        runner.send("inputStream", vec![AttributeValue::Long(code)]);
+    }
+    let out = runner.shutdown();
+    assert_eq!(
+        out,
+        vec![
+            vec![AttributeValue::Null],
+            vec![AttributeValue::Null],
+            vec![s("A")]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn substring_with_nan_start_or_length_gives_null() {
+    let app = "\
+        CREATE STREAM inputStream (t STRING, d DOUBLE);\n\
+        CREATE STREAM outputStream (a STRING, b STRING);\n\
+        INSERT INTO outputStream\n\
+        SELECT substring(t, d) AS a, substring(t, 1, d) AS b FROM inputStream;\n";
+    let runner = AppRunner::new(app, "outputStream").await;
+    runner.send(
+        "inputStream",
+        vec![s("hello"), AttributeValue::Double(f64::NAN)],
+    );
+    let out = runner.shutdown();
+    assert_eq!(out, vec![vec![AttributeValue::Null, AttributeValue::Null]]);
+}

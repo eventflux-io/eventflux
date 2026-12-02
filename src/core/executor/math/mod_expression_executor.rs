@@ -105,7 +105,9 @@ impl ExpressionExecutor for ModExpressionExecutor {
                         if r == 0 {
                             return Some(AttributeValue::Null);
                         } // Also catches a fraction that truncates to 0
-                        Some(AttributeValue::Int(l % r))
+                          // `MIN % -1` overflows and panics with `%`. The true remainder is 0,
+                          // which is what `wrapping_rem` returns.
+                        Some(AttributeValue::Int(l.wrapping_rem(r)))
                     }
                     ApiAttributeType::LONG => {
                         let l = left_val.to_i64_or_err_str("Mod")?;
@@ -113,7 +115,7 @@ impl ExpressionExecutor for ModExpressionExecutor {
                         if r == 0 {
                             return Some(AttributeValue::Null);
                         }
-                        Some(AttributeValue::Long(l % r))
+                        Some(AttributeValue::Long(l.wrapping_rem(r)))
                     }
                     ApiAttributeType::FLOAT => {
                         let l = left_val.to_f32_or_err_str("Mod")?;
@@ -151,5 +153,80 @@ impl ExpressionExecutor for ModExpressionExecutor {
             right_executor: self.right_executor.clone_executor(eventflux_app_context),
             return_type: self.return_type,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::executor::constant_expression_executor::ConstantExpressionExecutor;
+
+    fn modulo(
+        l: AttributeValue,
+        lt: ApiAttributeType,
+        r: AttributeValue,
+        rt: ApiAttributeType,
+    ) -> Option<AttributeValue> {
+        let exec = ModExpressionExecutor::new(
+            Box::new(ConstantExpressionExecutor::new(l, lt)),
+            Box::new(ConstantExpressionExecutor::new(r, rt)),
+        )
+        .unwrap();
+        exec.execute(None)
+    }
+
+    #[test]
+    fn int_min_mod_minus_one_is_zero() {
+        let result = modulo(
+            AttributeValue::Int(i32::MIN),
+            ApiAttributeType::INT,
+            AttributeValue::Int(-1),
+            ApiAttributeType::INT,
+        );
+        assert_eq!(result, Some(AttributeValue::Int(0)));
+    }
+
+    #[test]
+    fn long_min_mod_minus_one_is_zero() {
+        let result = modulo(
+            AttributeValue::Long(i64::MIN),
+            ApiAttributeType::LONG,
+            AttributeValue::Long(-1),
+            ApiAttributeType::LONG,
+        );
+        assert_eq!(result, Some(AttributeValue::Long(0)));
+    }
+
+    #[test]
+    fn long_min_mod_int_minus_one_is_zero() {
+        let result = modulo(
+            AttributeValue::Long(i64::MIN),
+            ApiAttributeType::LONG,
+            AttributeValue::Int(-1),
+            ApiAttributeType::INT,
+        );
+        assert_eq!(result, Some(AttributeValue::Long(0)));
+    }
+
+    #[test]
+    fn remainder_keeps_sign_of_left_operand() {
+        let result = modulo(
+            AttributeValue::Int(-7),
+            ApiAttributeType::INT,
+            AttributeValue::Int(3),
+            ApiAttributeType::INT,
+        );
+        assert_eq!(result, Some(AttributeValue::Int(-1)));
+    }
+
+    #[test]
+    fn zero_divisor_gives_null() {
+        let result = modulo(
+            AttributeValue::Int(7),
+            ApiAttributeType::INT,
+            AttributeValue::Int(0),
+            ApiAttributeType::INT,
+        );
+        assert_eq!(result, Some(AttributeValue::Null));
     }
 }
