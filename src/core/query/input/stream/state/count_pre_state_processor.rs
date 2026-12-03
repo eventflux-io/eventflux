@@ -17,6 +17,7 @@
 
 // count_pre_state_processor.rs - count quantifier matching (A{n}, A{m,n}, A+, A*, A?)
 
+use super::every_loop_back::EveryLoopBack;
 use super::post_state_processor::PostStateProcessor;
 use super::pre_state_processor::PreStateProcessor;
 use super::shared_processor_state::ProcessorSharedState;
@@ -38,6 +39,10 @@ pub struct CountPreStateProcessor {
     min_count: usize,
     max_count: usize,
     pub stream_processor: StreamPreStateProcessor,
+
+    // This processor's own 'every' loop back slot, not the wrapped processor's, so a
+    // loop back goes through this processor's add_every_state
+    every_loop_back: Arc<EveryLoopBack>,
 }
 
 impl CountPreStateProcessor {
@@ -60,6 +65,7 @@ impl CountPreStateProcessor {
                 app_context,
                 query_context,
             ),
+            every_loop_back: Arc::new(EveryLoopBack::new()),
         }
     }
 
@@ -133,12 +139,16 @@ impl PreStateProcessor for CountPreStateProcessor {
         self.stream_processor.add_every_state(state_event);
     }
 
-    fn update_state(&mut self) {
-        self.stream_processor.update_state();
+    fn every_loop_back(&self) -> &Arc<EveryLoopBack> {
+        &self.every_loop_back
     }
 
-    fn reset_state(&mut self) {
-        self.stream_processor.reset_state();
+    fn move_new_to_pending(&mut self) {
+        self.stream_processor.move_new_to_pending();
+    }
+
+    fn clear_state(&mut self) {
+        self.stream_processor.clear_state();
     }
 
     fn process_and_return(
@@ -1168,17 +1178,15 @@ mod tests {
             None,
         ));
 
-        let mut pre_proc = CountPreStateProcessor {
-            min_count: min,
-            max_count: max,
-            stream_processor: StreamPreStateProcessor::new(
-                0,
-                true,
-                StateType::Pattern,
-                app_ctx,
-                query_ctx,
-            ),
-        };
+        let mut pre_proc = CountPreStateProcessor::new(
+            min,
+            max,
+            0,
+            true, // is_start_state
+            StateType::Pattern,
+            app_ctx,
+            query_ctx,
+        );
 
         pre_proc
             .stream_processor
@@ -1686,17 +1694,15 @@ mod tests {
             None,
         ));
 
-        let mut pre_proc = CountPreStateProcessor {
-            min_count: min,
-            max_count: max,
-            stream_processor: StreamPreStateProcessor::new(
-                0,
-                true, // is_start_state = true
-                StateType::Pattern,
-                app_ctx,
-                query_ctx,
-            ),
-        };
+        let mut pre_proc = CountPreStateProcessor::new(
+            min,
+            max,
+            0,
+            true, // is_start_state
+            StateType::Pattern,
+            app_ctx,
+            query_ctx,
+        );
 
         // CRITICAL: Enable EVERY pattern for sliding window behavior
         pre_proc.stream_processor.set_every_pattern_flag(true);

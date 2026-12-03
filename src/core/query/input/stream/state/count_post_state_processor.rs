@@ -111,9 +111,15 @@ impl CountPostStateProcessor {
 }
 
 impl PostStateProcessor for CountPostStateProcessor {
-    fn process(&mut self, chunk: Option<Box<dyn ComplexEvent>>) -> Option<Box<dyn ComplexEvent>> {
-        if let Some(event) = chunk.as_ref() {
-            if let Some(state_event) = event.as_any().downcast_ref::<StateEvent>() {
+    fn process(
+        &mut self,
+        mut chunk: Option<Box<dyn ComplexEvent>>,
+    ) -> Option<Box<dyn ComplexEvent>> {
+        if let Some(event) = chunk.as_mut() {
+            if let Some(state_event) = event.as_any_mut().downcast_mut::<StateEvent>() {
+                // Stamped with the event that completed the count, so the output carries
+                // its time and not the time of the first event in the window
+                self.stream_processor.set_match_timestamp(state_event);
                 self.process_count_validation(state_event);
             }
         }

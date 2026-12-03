@@ -37,6 +37,7 @@ mod common;
 use common::pattern_chain_test_utils::{
     create_stream_definition, create_test_contexts, OutputCollector,
 };
+use common::run_within_deadline;
 
 /// Test an EVERY pattern, which restarts after each match
 ///
@@ -1321,5 +1322,131 @@ fn test_true_every_overlapping_count_quantifier_sliding_window() {
          Actual: {} match(es)\n\n\
          This is the expected behavior per PATTERN_GRAMMAR_V1.2_TEST_SPEC.md Test 2.9\n",
         collected.len()
+    );
+}
+
+/// EVERY on a single step has no loop back. Its start state opens a new match for each
+/// event by itself, and a loop back to itself would clear the overlapping windows a
+/// count step keeps open.
+///
+/// Pattern: EVERY (e1=A{1})
+/// Events: A(1) → A(2) → A(3), each sent while holding the pre processor lock, as the
+/// stream junction adapter does
+/// Expected: 3 matches, one per event, within the deadline
+#[test]
+fn test_every_single_step_restarts_without_loop_back() {
+    let (app_ctx, query_ctx) = create_test_contexts();
+
+    let mut builder = PatternChainBuilder::new(StateType::Pattern);
+    builder.add_step(PatternStepConfig::new(
+        "e1".to_string(),
+        "StreamA".to_string(),
+        1,
+        1,
+    ));
+    builder.set_every(true);
+
+    let mut chain = builder
+        .build(app_ctx, query_ctx)
+        .expect("Failed to build chain");
+    chain.init();
+    chain.setup_cloners(vec![create_stream_definition("StreamA")]);
+    chain.update_state();
+
+    let collector = OutputCollector::new();
+    let original = chain.post_processors[0].clone();
+    let wrapped = Arc::new(Mutex::new(collector.create_wrapper(original)));
+    chain.pre_processors_concrete[0]
+        .lock()
+        .unwrap()
+        .stream_processor
+        .set_this_state_post_processor(wrapped as Arc<Mutex<dyn PostStateProcessor>>);
+
+    assert!(
+        chain.post_processors[0]
+            .lock()
+            .unwrap()
+            .get_next_every_state_pre_processor()
+            .is_none(),
+        "a single step restarts by itself, and a loop back would clear its open windows"
+    );
+
+    let pre = chain.pre_processors[0].clone();
+    run_within_deadline(
+        "sending to EVERY (e1=A{1})",
+        std::time::Duration::from_secs(5),
+        move || {
+            for v in 1..=3 {
+                let mut event = StreamEvent::new(v * 1000, 1, 0, 0);
+                event.before_window_data = vec![AttributeValue::Long(v)];
+                let mut guard = pre.lock().unwrap();
+                guard.update_state();
+                guard.process(Some(Box::new(event)));
+            }
+        },
+    );
+
+    let values: Vec<AttributeValue> = collector
+        .get_outputs()
+        .iter()
+        .map(|state| {
+            state
+                .get_stream_event(0)
+                .expect("match holds e1")
+                .before_window_data[0]
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            AttributeValue::Long(1),
+            AttributeValue::Long(2),
+            AttributeValue::Long(3)
+        ]
+    );
+}
+
+/// The EVERY loop back points from the last step back to the first. It must not keep
+/// the chain alive once the chain is dropped, for example when an app is redeployed.
+///
+/// Pattern: EVERY (e1=A -> e2=B)
+/// Expected: the first pre processor is freed when the chain is dropped
+#[test]
+fn test_every_loop_back_does_not_keep_chain_alive() {
+    let (app_ctx, query_ctx) = create_test_contexts();
+
+    let mut builder = PatternChainBuilder::new(StateType::Pattern);
+    builder.add_step(PatternStepConfig::new(
+        "e1".to_string(),
+        "StreamA".to_string(),
+        1,
+        1,
+    ));
+    builder.add_step(PatternStepConfig::new(
+        "e2".to_string(),
+        "StreamB".to_string(),
+        1,
+        1,
+    ));
+    builder.set_every(true);
+
+    let chain = builder
+        .build(app_ctx, query_ctx)
+        .expect("Failed to build chain");
+    assert!(
+        chain.post_processors[1]
+            .lock()
+            .unwrap()
+            .get_next_every_state_pre_processor()
+            .is_some(),
+        "the last step loops back to the first"
+    );
+
+    let first_pre = Arc::downgrade(&chain.pre_processors[0]);
+    drop(chain);
+    assert!(
+        first_pre.upgrade().is_none(),
+        "the loop back kept the first pre processor alive"
     );
 }

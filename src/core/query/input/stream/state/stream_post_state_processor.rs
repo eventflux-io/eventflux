@@ -20,23 +20,26 @@
 
 use crate::core::event::complex_event::ComplexEvent;
 use crate::core::event::state::state_event::StateEvent;
+use crate::core::query::input::stream::state::every_loop_back::EveryLoopBack;
 use crate::core::query::input::stream::state::post_state_processor::PostStateProcessor;
 use crate::core::query::input::stream::state::pre_state_processor::PreStateProcessor;
 use crate::core::query::input::stream::state::shared_processor_state::ProcessorSharedState;
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Default PostStateProcessor. Handles the matches of one pattern step.
 ///
 /// When a PreStateProcessor matches an event, it sends the matched StateEvent here.
 /// This processor then:
 ///
-/// 1. **Sets the timestamp** of the StateEvent from the matched StreamEvent
+/// 1. **Sets the timestamp** of the StateEvent from the matched StreamEvent, the last
+///    one at this position
 /// 2. **Marks the state changed** through the ProcessorSharedState it shares with the
 ///    pre processor, without locking the pre processor
 /// 3. **Passes the StateEvent on** to whichever of these are set:
 ///    - `next_state_pre_processor`: the next step (A -> B -> C)
-///    - `next_every_state_pre_processor`: the loop back for 'every' patterns
+///    - `next_every_state_pre_processor`: the loop back for 'every' patterns, left in
+///      its `every_loop_back` slot rather than sent
 ///    - `callback_pre_state_processor`: only told that its state changed
 ///    - `next_processor`: the way to the query output
 ///
@@ -53,20 +56,21 @@ use std::sync::{Arc, Mutex};
 /// PreB receives StateEvent and continues matching...
 /// ```
 ///
-/// **Example Pattern: every A**
+/// **Example Pattern: every (A -> B)**
 /// ```text
-/// Event arrives at PreA (start state)
-/// PreA matches condition
-/// PreA forwards to PostA
-/// PostA.process():
-///   - Forward to next_every_state_pre_processor (loops back to PreA)
+/// Event arrives at PreB, which holds a state with A
+/// PreB matches condition
+/// PreB forwards to PostB
+/// PostB.process():
+///   - Leave the StateEvent in PreA's every_loop_back slot, the loop back for 'every'
 ///   - Forward to next_processor (output)
-/// PreA receives same StateEvent and continues matching next A...
+/// PreA adds it in its next update_state() and starts again...
 /// ```
 ///
 /// **Design notes**:
 /// - Linked processors are held as Arc<Mutex<>> so several owners can share them
-///   across threads
+///   across threads. The 'every' target is held weakly, because it points back up the
+///   chain and a strong link would keep the whole chain alive after it is dropped.
 /// - The StateEvent is cloned only when a next or every target needs it
 /// - `is_event_returned` records whether a match went toward the output
 pub struct StreamPostStateProcessor {
@@ -85,8 +89,15 @@ pub struct StreamPostStateProcessor {
     /// Next step's pre processor (A -> B -> C)
     next_state_pre_processor: Option<Arc<Mutex<dyn PreStateProcessor>>>,
 
-    /// Pre processor that 'every' loops back to
-    next_every_state_pre_processor: Option<Arc<Mutex<dyn PreStateProcessor>>>,
+    /// Pre processor that 'every' loops back to. Only read to report the wiring, since
+    /// matches go through `next_every_loop_back`. Weak, because it points back up the
+    /// chain (PreA -> PostA -> PreB -> PostB -> PreA), and a strong link would keep the
+    /// chain alive after it is dropped.
+    next_every_state_pre_processor: Option<Weak<Mutex<dyn PreStateProcessor>>>,
+
+    /// Slot of the 'every' target where loop backs are left. Locking the target instead
+    /// could deadlock, see EveryLoopBack.
+    next_every_loop_back: Option<Arc<EveryLoopBack>>,
 
     /// Callback pre processor, meant for count quantifiers (A{2,5})
     callback_pre_state_processor: Option<Arc<Mutex<dyn PreStateProcessor>>>,
@@ -108,6 +119,7 @@ impl StreamPostStateProcessor {
             this_state_pre_processor: None,
             next_state_pre_processor: None,
             next_every_state_pre_processor: None,
+            next_every_loop_back: None,
             callback_pre_state_processor: None,
             next_processor: None,
             is_event_returned: false,
@@ -132,12 +144,24 @@ impl StreamPostStateProcessor {
         self.next_state_pre_processor.clone()
     }
 
-    pub fn get_next_every_state_pre_processor(&self) -> Option<Arc<Mutex<dyn PreStateProcessor>>> {
-        self.next_every_state_pre_processor.clone()
-    }
-
     pub fn get_callback_pre_state_processor(&self) -> Option<Arc<Mutex<dyn PreStateProcessor>>> {
         self.callback_pre_state_processor.clone()
+    }
+
+    /// Set the timestamp of a match to the time of the event that completed it, the last
+    /// event at this `state_id`. A count step holds several events there, and the
+    /// first one is not the one that completed the match. Does nothing when this
+    /// position is empty.
+    ///
+    /// Public so CountPostStateProcessor and LogicalPostStateProcessor can stamp their
+    /// matches the same way.
+    pub fn set_match_timestamp(&self, state_event: &mut StateEvent) {
+        if let Some(timestamp) = state_event
+            .get_last_event(self.state_id)
+            .map(|matched| matched.timestamp)
+        {
+            state_event.set_timestamp(timestamp);
+        }
     }
 
     /// Handle a matched StateEvent.
@@ -146,14 +170,14 @@ impl StreamPostStateProcessor {
     /// Otherwise:
     /// 1. Marks the shared state changed
     /// 2. Sets `is_event_returned` when a next processor is set
-    /// 3. Sends a copy, with its timestamp set from the StreamEvent, to the next and
-    ///    every pre processors
+    /// 3. Adds a copy, with its timestamp set from the last StreamEvent at this
+    ///    position, to the next pre processor, and leaves one for the 'every' target
     /// 4. Calls `state_changed()` on the callback pre processor
     /// 5. Sends the original StateEvent to the next processor
     ///
     /// Public so LogicalPostStateProcessor can call it.
     pub fn process_state_event(&mut self, state_event: &StateEvent) {
-        if let Some(stream_event) = state_event.get_stream_event(self.state_id) {
+        if let Some(matched) = state_event.get_last_event(self.state_id) {
             // Uses the shared atomic state, so the pre processor is not locked and
             // cannot deadlock
             if let Some(ref shared) = self.shared_state {
@@ -164,45 +188,8 @@ impl StreamPostStateProcessor {
                 self.is_event_returned = true;
             }
 
-            // Clone only when some pre processor needs the event
-            let needs_next = self.next_state_pre_processor.is_some();
-            let needs_every = self.next_every_state_pre_processor.is_some();
-
-            if needs_next || needs_every {
-                let mut state_event_copy = state_event.clone();
-                state_event_copy.set_timestamp(stream_event.timestamp);
-
-                // Grow the StateEvent so the target has a slot. A target with
-                // state_id N needs N+1 positions (0..N).
-                if needs_next && needs_every {
-                    // Both need it, so clone once more for the next step
-                    if let Some(ref next_pre) = self.next_state_pre_processor {
-                        let mut expanded = state_event_copy.clone();
-                        let next_state_id = next_pre.lock().unwrap().state_id();
-                        expanded.expand_to_size(next_state_id + 1);
-                        next_pre.lock().unwrap().add_state(expanded);
-                    }
-                    if let Some(ref next_every) = self.next_every_state_pre_processor {
-                        let next_every_state_id = next_every.lock().unwrap().state_id();
-                        state_event_copy.expand_to_size(next_every_state_id + 1);
-                        next_every.lock().unwrap().add_every_state(state_event_copy);
-                    }
-                } else if needs_next {
-                    // Only one target, so move the copy without cloning again
-                    if let Some(ref next_pre) = self.next_state_pre_processor {
-                        let next_state_id = next_pre.lock().unwrap().state_id();
-                        state_event_copy.expand_to_size(next_state_id + 1);
-                        next_pre.lock().unwrap().add_state(state_event_copy);
-                    }
-                } else {
-                    // Only the every target needs it, so move the copy without cloning
-                    if let Some(ref next_every) = self.next_every_state_pre_processor {
-                        let next_every_state_id = next_every.lock().unwrap().state_id();
-                        state_event_copy.expand_to_size(next_every_state_id + 1);
-                        next_every.lock().unwrap().add_every_state(state_event_copy);
-                    }
-                }
-            }
+            self.send_to_next_state(state_event, matched.timestamp);
+            self.send_to_every_target(state_event, matched.timestamp);
 
             // The callback is only marked changed. Count quantifier restarts are handled
             // inside CountPreStateProcessor.
@@ -218,6 +205,32 @@ impl StreamPostStateProcessor {
                     .unwrap()
                     .process(Some(Box::new(state_event.clone())));
             }
+        }
+    }
+
+    /// Add a copy of a match, stamped with `timestamp`, to the next step's pre
+    /// processor, grown so that step's position fits. Does nothing when no next step is
+    /// set.
+    fn send_to_next_state(&self, state_event: &StateEvent, timestamp: i64) {
+        if let Some(ref next_pre) = self.next_state_pre_processor {
+            let mut copy = state_event.clone();
+            copy.set_timestamp(timestamp);
+            let mut next_pre = next_pre.lock().unwrap();
+            copy.expand_to_size(next_pre.state_id() + 1);
+            next_pre.add_state(copy);
+        }
+    }
+
+    /// Leave a copy of a match, stamped with `timestamp`, for the 'every' target, so the
+    /// pattern can start again. Does nothing when no target is set.
+    ///
+    /// The target adds it in its next `update_state`. It is not locked here, see
+    /// EveryLoopBack for why.
+    fn send_to_every_target(&self, state_event: &StateEvent, timestamp: i64) {
+        if let Some(ref every_loop_back) = self.next_every_loop_back {
+            let mut copy = state_event.clone();
+            copy.set_timestamp(timestamp);
+            every_loop_back.put(copy);
         }
     }
 }
@@ -252,22 +265,12 @@ impl Debug for StreamPostStateProcessor {
 impl PostStateProcessor for StreamPostStateProcessor {
     fn process(&mut self, chunk: Option<Box<dyn ComplexEvent>>) -> Option<Box<dyn ComplexEvent>> {
         if let Some(mut event) = chunk {
-            if let Some(state_event) = event.as_any().downcast_ref::<StateEvent>() {
-                // Set the timestamp here for the last step, which has only a
-                // next_processor and no next_state_pre_processor. Otherwise its matches
-                // would be emitted with timestamp -1.
-                if let Some(stream_event) = state_event.get_stream_event(self.state_id) {
-                    let timestamp = stream_event.timestamp;
-
-                    // We own the Box, so set the timestamp in place without a copy
-                    if let Some(state_event_mut) = event.as_any_mut().downcast_mut::<StateEvent>() {
-                        state_event_mut.set_timestamp(timestamp);
-                    }
-                }
-
-                if let Some(state_event) = event.as_any().downcast_ref::<StateEvent>() {
-                    self.process_state_event(state_event);
-                }
+            if let Some(state_event) = event.as_any_mut().downcast_mut::<StateEvent>() {
+                // Stamp here for the last step, which has only a next_processor and no
+                // next_state_pre_processor. Otherwise its matches would be emitted with
+                // timestamp -1. We own the Box, so it is set in place without a copy.
+                self.set_match_timestamp(state_event);
+                self.process_state_event(state_event);
 
                 // process_state_event already sent the event to next_processor. It is
                 // also returned here when next_processor is set.
@@ -298,11 +301,20 @@ impl PostStateProcessor for StreamPostStateProcessor {
         self.next_state_pre_processor = Some(next_state_pre_processor);
     }
 
+    /// Locks `next_every_state_pre_processor` once to take its `every_loop_back` slot,
+    /// where loop backs are left from then on.
     fn set_next_every_state_pre_processor(
         &mut self,
         next_every_state_pre_processor: Arc<Mutex<dyn PreStateProcessor>>,
     ) {
-        self.next_every_state_pre_processor = Some(next_every_state_pre_processor);
+        let every_loop_back = Arc::clone(
+            next_every_state_pre_processor
+                .lock()
+                .unwrap()
+                .every_loop_back(),
+        );
+        self.next_every_loop_back = Some(every_loop_back);
+        self.next_every_state_pre_processor = Some(Arc::downgrade(&next_every_state_pre_processor));
     }
 
     fn set_callback_pre_state_processor(
@@ -313,7 +325,9 @@ impl PostStateProcessor for StreamPostStateProcessor {
     }
 
     fn get_next_every_state_pre_processor(&self) -> Option<Arc<Mutex<dyn PreStateProcessor>>> {
-        self.next_every_state_pre_processor.clone()
+        self.next_every_state_pre_processor
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     fn is_event_returned(&self) -> bool {
@@ -419,10 +433,46 @@ mod tests {
         let mut post_processor = StreamPostStateProcessor::new(0);
         let next_every_pre_processor = create_test_pre_processor(0, true, StateType::Pattern);
 
-        post_processor.set_next_every_state_pre_processor(next_every_pre_processor);
+        post_processor.set_next_every_state_pre_processor(next_every_pre_processor.clone());
         assert!(post_processor
             .get_next_every_state_pre_processor()
             .is_some());
+
+        // The link is weak, so it does not keep the target alive
+        drop(next_every_pre_processor);
+        assert!(post_processor
+            .get_next_every_state_pre_processor()
+            .is_none());
+    }
+
+    #[test]
+    fn test_every_loop_back_does_not_lock_target() {
+        let mut post_processor = StreamPostStateProcessor::new(1);
+        let first_pre = create_test_pre_processor(0, true, StateType::Pattern);
+        post_processor.set_next_every_state_pre_processor(first_pre.clone());
+
+        let mut state_event = StateEvent::new(2, 0);
+        state_event.set_event(1, StreamEvent::new(1000, 1, 0, 0));
+
+        // Hold the target's lock, as another thread handling its own event would, while
+        // this post processor handles a match on a second thread
+        let target_guard = first_pre.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            post_processor.process_state_event(&state_event);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the 'every' loop back waited for the target's lock");
+        drop(target_guard);
+
+        // Left in the slot, so the target's lists were not touched
+        assert_eq!(first_pre.lock().unwrap().new_count(), 0);
+        assert_eq!(first_pre.lock().unwrap().pending_count(), 0);
+
+        first_pre.lock().unwrap().update_state();
+        assert_eq!(first_pre.lock().unwrap().pending_count(), 1);
     }
 
     #[test]

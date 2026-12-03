@@ -40,12 +40,14 @@ use std::sync::{Arc, Mutex};
 ///               (next state) (next state) (final match)
 /// ```
 ///
-/// **'every' Pattern**:
+/// **'every' Pattern**, `every (A -> B)`:
 /// ```text
-/// Event -> PreA (every) -> PostA ─┐
-///              ^                   │
-///              └───────────────────┘ (loop back for continuous matching)
+/// Event -> PreA -> PostA -> PreB -> PostB -> Output
+///           ^                          │
+///           └──────────────────────────┘ (loop back, left in PreA's every_loop_back)
 /// ```
+/// A single step `every A` has no loop back. Its start state opens a new match for
+/// each event by itself.
 ///
 /// **Main jobs**:
 /// - Pass the matched StateEvent to the next processors in the chain
@@ -77,7 +79,11 @@ pub trait PostStateProcessor: Debug + Send + Sync {
 
     /// Set the PreStateProcessor that 'every' loops back to, so matching starts again.
     ///
-    /// Example: for "every A", PostA sends the StateEvent back to PreA.
+    /// Example: for `every (A -> B)`, PostB sends each match back to PreA. It leaves the
+    /// match in PreA's `every_loop_back` slot and does not lock PreA while handling
+    /// matches. Wiring is different. This method may lock
+    /// `next_every_state_pre_processor` to take that slot, so the caller must not hold
+    /// its lock.
     fn set_next_every_state_pre_processor(
         &mut self,
         next_every_state_pre_processor: Arc<

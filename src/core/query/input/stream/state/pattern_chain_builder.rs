@@ -221,17 +221,18 @@ impl PatternChainBuilder {
         steps
     }
 
-    /// Turn EVERY on or off, so the pattern starts again after each match.
+    /// Turn EVERY on or off, so the pattern keeps matching.
     ///
-    /// With EVERY on, a finished match loops back to the first step so a new instance
-    /// can begin. For example:
+    /// With EVERY on, each event that matches the first step starts its own instance,
+    /// so instances overlap. For example:
     /// - Pattern: EVERY (A -> B)
-    /// - Events: A(1) → B(2) → A(3) → B(4)
-    /// - Matches: A1-B2 (finishes and restarts) and A3-B4 (new instance)
+    /// - Events: A(1) → A(2) → B(3)
+    /// - Matches: A1-B3 and A2-B3
     ///
-    /// Each match restarts the pattern. Whole patterns do not run as overlapping
-    /// instances, though a count step at the start can still open overlapping windows
-    /// (see CountPreStateProcessor).
+    /// A finished match also loops back to the first step, which drops the count
+    /// windows still open there, so the next match starts fresh (see
+    /// CountPreStateProcessor). A pattern of one step has no loop back, because its
+    /// start state already opens a new instance for each event.
     ///
     /// # Restrictions
     /// - Only valid in PATTERN mode, not SEQUENCE. `validate` rejects it otherwise.
@@ -313,7 +314,8 @@ impl PatternChainBuilder {
     ///   LogicalPostStateProcessors, linked as partners
     ///
     /// Elements are chained in order, element[0] → element[1] → ... → element[n]. With
-    /// EVERY on, the last element's post processors loop back to the first pre processor.
+    /// EVERY on, the last element's post processors loop back to the first pre processor,
+    /// except in a chain of one step, which restarts by itself.
     ///
     /// # Errors
     /// Returns the `validate` error message when the chain is not valid.
@@ -491,8 +493,11 @@ impl PatternChainBuilder {
         }
 
         // With EVERY on, loop every post processor of the last element back to the first
-        // pre processor
-        if self.is_every {
+        // pre processor. A single step gets no loop back. Its EVERY start state already
+        // opens a new match for each event (see CountPreStateProcessor::process_and_return),
+        // and a loop back to itself would clear the overlapping windows it keeps open.
+        let is_single_step = matches!(self.elements.as_slice(), [PatternElement::Step(_)]);
+        if self.is_every && !is_single_step {
             let last_element_start_idx: usize = self.elements[..self.elements.len() - 1]
                 .iter()
                 .map(|e| e.state_count())
@@ -507,9 +512,11 @@ impl PatternChainBuilder {
                     .unwrap()
                     .set_next_every_state_pre_processor(first_pre.clone());
             }
+        }
 
-            // Only count pre processors get the EVERY flag. Logical pre processors handle
-            // EVERY in their own add_every_state.
+        // Only count pre processors get the EVERY flag. Logical pre processors handle
+        // EVERY in their own add_every_state.
+        if self.is_every {
             for pre in &pre_processors_concrete {
                 pre.lock()
                     .unwrap()
@@ -602,10 +609,12 @@ impl ProcessorChain {
         }
     }
 
-    /// Call update_state on every pre processor, which moves its new list to pending.
+    /// Call update_state on every pre processor, which adds its waiting 'every' loop
+    /// back and moves its new list to pending.
     ///
     /// Call it after events are processed, so states forwarded to later steps become
-    /// pending there and can match the next event.
+    /// pending there and can match the next event. It is also the only way an 'every'
+    /// loop back reaches the first step.
     pub fn update_state(&mut self) {
         for pre in &self.pre_processors {
             pre.lock().unwrap().update_state();

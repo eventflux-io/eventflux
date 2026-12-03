@@ -22,6 +22,7 @@ use crate::core::config::eventflux_app_context::EventFluxAppContext;
 use crate::core::config::eventflux_query_context::EventFluxQueryContext;
 use crate::core::event::complex_event::ComplexEvent;
 use crate::core::event::state::state_event::StateEvent;
+use crate::core::query::input::stream::state::every_loop_back::EveryLoopBack;
 use crate::core::query::input::stream::state::pre_state_processor::PreStateProcessor;
 use crate::core::query::input::stream::state::stream_pre_state_processor::{
     StateType, StreamPreStateProcessor,
@@ -71,6 +72,11 @@ pub struct LogicalPreStateProcessor {
     /// Lock held by both partners around every state change, so the two sides stay
     /// in step across threads
     shared_lock: Arc<Mutex<()>>,
+
+    /// This side's own 'every' loop back slot, not the wrapped processor's, so a loop
+    /// back goes through this side's add_every_state, which also mirrors it to the
+    /// partner
+    every_loop_back: Arc<EveryLoopBack>,
 }
 
 impl LogicalPreStateProcessor {
@@ -102,6 +108,7 @@ impl LogicalPreStateProcessor {
             logical_type,
             partner_processor: None,
             shared_lock: Arc::new(Mutex::new(())),
+            every_loop_back: Arc::new(EveryLoopBack::new()),
         }
     }
 
@@ -140,14 +147,6 @@ impl LogicalPreStateProcessor {
         self.base_processor.init();
     }
 
-    pub fn update_state(&mut self) {
-        self.base_processor.update_state();
-    }
-
-    pub fn reset_state(&mut self) {
-        self.base_processor.reset_state();
-    }
-
     pub fn process_and_return(
         &mut self,
         chunk: Option<Box<dyn crate::core::event::complex_event::ComplexEvent>>,
@@ -165,13 +164,6 @@ impl LogicalPreStateProcessor {
     pub fn add_event_to_new_list(&mut self, state_event: StateEvent) {
         let mut state = self.base_processor.state.lock().unwrap();
         state.add_to_new_list(state_event);
-    }
-
-    /// Move every state in the new list to pending. The partner calls this from
-    /// `update_state`.
-    pub fn move_new_to_pending_for_partner(&mut self) {
-        let mut state = self.base_processor.state.lock().unwrap();
-        state.move_new_to_pending();
     }
 
     /// Clear the pending list. The partner calls this from `reset_state`.
@@ -264,20 +256,24 @@ impl PreStateProcessor for LogicalPreStateProcessor {
         }
     }
 
-    fn update_state(&mut self) {
+    fn every_loop_back(&self) -> &Arc<EveryLoopBack> {
+        &self.every_loop_back
+    }
+
+    fn move_new_to_pending(&mut self) {
         let _lock = self.shared_lock.lock().unwrap();
 
         // Move new states to pending on both sides
-        self.base_processor.update_state();
+        self.base_processor.move_new_to_pending();
 
         if let Some(ref partner) = self.partner_processor {
             if let Ok(mut partner_guard) = partner.lock() {
-                partner_guard.move_new_to_pending_for_partner();
+                partner_guard.base_processor.move_new_to_pending();
             }
         }
     }
 
-    fn reset_state(&mut self) {
+    fn clear_state(&mut self) {
         let _lock = self.shared_lock.lock().unwrap();
 
         // OR always clears both sides. AND clears only when both sides have the same
@@ -298,7 +294,7 @@ impl PreStateProcessor for LogicalPreStateProcessor {
         };
 
         if should_clear {
-            self.base_processor.reset_state();
+            self.base_processor.clear_state();
 
             if let Some(ref partner) = self.partner_processor {
                 if let Ok(mut partner_guard) = partner.lock() {

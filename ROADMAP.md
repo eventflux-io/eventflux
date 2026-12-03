@@ -55,8 +55,8 @@ Full pattern/sequence runtime with SQL parser integration.
 | StateEvent with multi-stream tracking                                                       | Done   |
 | Pre/PostStateProcessor architecture                                                         | Done   |
 | StreamPreStateProcessor, StreamPostStateProcessor                                           | Done   |
-| LogicalPreStateProcessor (AND/OR patterns)                                                  | Done   |
-| LogicalPostStateProcessor                                                                   | Done   |
+| LogicalPreStateProcessor (AND/OR patterns)                                                  | Partial |
+| LogicalPostStateProcessor                                                                   | Partial |
 | PatternStreamReceiver, SequenceStreamReceiver                                               | Done   |
 | Lock-free ProcessorSharedState                                                              | Done   |
 | CountPreStateProcessor (`A{3}`, `A{2,5}`)                                                   | Done   |
@@ -70,12 +70,14 @@ Full pattern/sequence runtime with SQL parser integration.
 | CollectionAggregationFunction trait + 6 implementations (count, sum, avg, min, max, stdDev) | Done   |
 | FROM PATTERN / FROM SEQUENCE SQL parsing                                                    | Done   |
 | Pattern validation (EVERY restrictions, count bounds)                                       | Done   |
-| `e1[0].price`, `e1[last].symbol` in SELECT                                                  | Done   |
+| `e1[0].price`, `e1[last].symbol` in SELECT                                                  | Broken |
 | TimerWheel for scheduler-based operations                                                   | Done   |
 
 **Known limitations** (unchanged since M2):
 
 - PATTERN/SEQUENCE in JOINs: not supported (explicit error)
+- Indexed access such as `e1[0].price` in SELECT returns NULL, because the selector sees the flattened match and not the StateEvent (#300)
+- Logical groups built into a `PatternChainBuilder` chain never match. Top level AND/OR in SQL works, since it uses a separate path (#301)
 - Event-count WITHIN: blocked (use time-based)
 - A+, A* syntax: rejected by design (unbounded)
 - Absent patterns (NOT ... FOR): not implemented (requires scheduler integration)
