@@ -18,7 +18,7 @@
 // Pattern compatibility tests
 // Reference: query/pattern/EveryPatternTestCase.java, LogicalPatternTestCase.java, WithinPatternTestCase.java
 
-use super::common::AppRunner;
+use super::common::{run_within_deadline, AppRunner};
 use eventflux::core::event::value::AttributeValue;
 
 // ============================================================================
@@ -3435,4 +3435,141 @@ async fn pattern_where_keeps_output_rate_flush() {
     runner.send("B", vec![AttributeValue::Int(2)]);
     let out = runner.shutdown();
     assert_eq!(out.len(), 2, "got {out:?}");
+}
+
+// ============================================================================
+// EVERY DEADLOCKS
+// The EVERY loop back used to lock a pre processor while handling a match. With one
+// element it locked the pre processor already handling the event, so the sending
+// thread hung. With two steps on two threads, each thread waited for the other's step.
+// These tests run on a helper thread with a deadline, so a hang fails the test instead
+// of blocking CI.
+// ============================================================================
+
+/// How long a test may take before a stuck thread is assumed
+const DEADLOCK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// EVERY on one plain element matches each event, stamped with that event's time.
+#[tokio::test]
+async fn pattern_every_single_element() {
+    let app = "\
+        CREATE STREAM Event (v INT);\n\
+        INSERT INTO Out SELECT e1.v AS v, eventTimestamp() AS ts\n\
+        FROM PATTERN (EVERY e1=Event);\n";
+    let runner = AppRunner::new(app, "Out").await;
+    let out = run_within_deadline("sending to EVERY e1=Event", DEADLOCK_DEADLINE, move || {
+        for v in 1..=3 {
+            runner.send_with_ts("Event", i64::from(v) * 1000, vec![AttributeValue::Int(v)]);
+        }
+        runner.shutdown()
+    });
+    assert_eq!(
+        out,
+        (1..=3)
+            .map(|v| vec![
+                AttributeValue::Int(v),
+                AttributeValue::Long(i64::from(v) * 1000)
+            ])
+            .collect::<Vec<_>>()
+    );
+}
+
+/// EVERY on one count element opens a window at each event, so windows overlap.
+/// `e1.v` reads the first event of the window, and the match is stamped with the time
+/// of the event that completed it.
+#[tokio::test]
+async fn pattern_every_single_count_element() {
+    let app = "\
+        CREATE STREAM Event (v INT);\n\
+        INSERT INTO Out SELECT e1.v AS v, eventTimestamp() AS ts\n\
+        FROM PATTERN (EVERY (e1=Event{2}));\n";
+    let runner = AppRunner::new(app, "Out").await;
+    let out = run_within_deadline(
+        "sending to EVERY (e1=Event{2})",
+        DEADLOCK_DEADLINE,
+        move || {
+            for v in 1..=4 {
+                runner.send_with_ts("Event", i64::from(v) * 1000, vec![AttributeValue::Int(v)]);
+            }
+            runner.shutdown()
+        },
+    );
+    // Windows [1,2], [2,3] and [3,4], each completed by its second event
+    assert_eq!(
+        out,
+        (1..=3)
+            .map(|v| vec![
+                AttributeValue::Int(v),
+                AttributeValue::Long(i64::from(v + 1) * 1000)
+            ])
+            .collect::<Vec<_>>()
+    );
+}
+
+/// EVERY over two steps keeps matching when its two streams are handled on two threads
+/// at once. With async streams, each stream's own thread holds one step while the
+/// match moves to the other step, and the EVERY loop back runs from the last step to
+/// the first.
+#[tokio::test]
+async fn pattern_every_two_steps_concurrent_streams() {
+    const EVENTS_PER_STREAM: i32 = 20_000;
+    // The buffers hold every event, so a busy machine slows the streams down but never
+    // fills them. A full buffer rejects the send.
+    let app = "\
+        CREATE STREAM A (v INT) WITH ('async.enabled' = 'true', 'async.buffer_size' = '65536');\n\
+        CREATE STREAM B (v INT) WITH ('async.enabled' = 'true', 'async.buffer_size' = '65536');\n\
+        INSERT INTO Out SELECT e1.v AS a, e2.v AS b\n\
+        FROM PATTERN (EVERY (e1=A -> e2=B));\n";
+    let runner = std::sync::Arc::new(AppRunner::new(app, "Out").await);
+    run_within_deadline(
+        "EVERY (e1=A -> e2=B) on two busy streams",
+        DEADLOCK_DEADLINE,
+        move || {
+            // Start both senders together so the two streams are busy at the same time
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let senders: Vec<_> = ["A", "B"]
+                .into_iter()
+                .map(|stream| {
+                    let runner = std::sync::Arc::clone(&runner);
+                    let start = std::sync::Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for v in 0..EVENTS_PER_STREAM {
+                            runner.send(stream, vec![AttributeValue::Int(v)]);
+                        }
+                    })
+                })
+                .collect();
+            for sender in senders {
+                sender.join().unwrap();
+            }
+
+            // Prove the pattern still matches. A stuck stream thread never handles
+            // B(-1). Retried, because the two streams may handle A(-1) and B(-1) out of
+            // order.
+            let b_marker_matched = || {
+                runner
+                    .collected
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row[1] == AttributeValue::Int(-1))
+            };
+            let give_up_at = std::time::Instant::now() + DEADLOCK_DEADLINE / 2;
+            while !b_marker_matched() {
+                assert!(
+                    std::time::Instant::now() < give_up_at,
+                    "EVERY (e1=A -> e2=B) stopped matching after both streams were busy"
+                );
+                runner.send("A", vec![AttributeValue::Int(-1)]);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                runner.send("B", vec![AttributeValue::Int(-1)]);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+
+            std::sync::Arc::try_unwrap(runner)
+                .expect("senders are done")
+                .shutdown();
+        },
+    );
 }

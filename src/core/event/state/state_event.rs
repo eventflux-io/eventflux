@@ -225,6 +225,15 @@ impl StateEvent {
         Some(stream_event)
     }
 
+    /// Returns the last event of the chain at `position`, the one added most recently.
+    ///
+    /// For a position that holds one event, that is the event itself. Returns `None` if
+    /// `position` is out of range, the slot is empty, or a link is not a StreamEvent.
+    pub fn get_last_event(&self, position: usize) -> Option<&StreamEvent> {
+        use crate::core::util::eventflux_constants::CURRENT;
+        self.get_stream_event_by_position(&[position as i32, CURRENT])
+    }
+
     /// Removes and returns the last event of the chain at `position`.
     ///
     /// Count quantifiers use this to backtrack. Returns `None` if `position` is out of
@@ -606,6 +615,20 @@ mod tests {
         assert_eq!(state.count_events_at(0), 1);
         let chain = state.get_event_chain(0);
         assert_eq!(chain[0].timestamp, 100);
+    }
+
+    #[test]
+    fn test_get_last_event() {
+        let mut state = StateEvent::new(2, 0);
+        assert!(state.get_last_event(0).is_none());
+        assert!(state.get_last_event(5).is_none());
+
+        state.add_event(0, StreamEvent::new(100, 1, 0, 0));
+        assert_eq!(state.get_last_event(0).unwrap().timestamp, 100);
+
+        state.add_event(0, StreamEvent::new(200, 1, 0, 0));
+        state.add_event(0, StreamEvent::new(300, 1, 0, 0));
+        assert_eq!(state.get_last_event(0).unwrap().timestamp, 300);
     }
 
     #[test]

@@ -187,8 +187,10 @@ impl Debug for LogicalPostStateProcessor {
 
 impl PostStateProcessor for LogicalPostStateProcessor {
     fn process(&mut self, chunk: Option<Box<dyn ComplexEvent>>) -> Option<Box<dyn ComplexEvent>> {
-        if let Some(event) = chunk {
-            if let Some(state_event) = event.as_any().downcast_ref::<StateEvent>() {
+        if let Some(mut event) = chunk {
+            if let Some(state_event) = event.as_any_mut().downcast_mut::<StateEvent>() {
+                // Stamped with this side's event, the one that completed the match
+                self.base_processor.set_match_timestamp(state_event);
                 self.process_with_logic(state_event);
 
                 // Hand the chunk back only when a next processor is set. This happens

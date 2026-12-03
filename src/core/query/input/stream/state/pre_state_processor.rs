@@ -20,6 +20,7 @@
 
 use crate::core::event::complex_event::ComplexEvent;
 use crate::core::event::state::state_event::StateEvent;
+use crate::core::query::input::stream::state::every_loop_back::EveryLoopBack;
 use crate::core::query::input::stream::state::post_state_processor::PostStateProcessor;
 use crate::core::query::input::stream::state::shared_processor_state::ProcessorSharedState;
 use std::fmt::Debug;
@@ -34,7 +35,8 @@ use std::sync::{Arc, Mutex};
 /// **Lifecycle**:
 /// 1. **init()**: set up. A start state creates an empty StateEvent.
 /// 2. **add_state()**: add a candidate state to the new list
-/// 3. **update_state()**: move new states to pending, sorted by timestamp
+/// 3. **update_state()**: add the waiting 'every' loop back, then move new states to
+///    pending, sorted by timestamp
 /// 4. **process_and_return()**: try the incoming event against every pending state
 /// 5. **reset_state()**: clear after a match. A start state sets itself up again.
 ///
@@ -81,29 +83,68 @@ pub trait PreStateProcessor: Debug + Send + Sync {
 
     /// Add a StateEvent sent back by an 'every' loop, so the pattern can start again.
     ///
-    /// For `every A -> B`, a match passes the state both to the next step and back
-    /// through this method.
+    /// For `every (A -> B)`, a match on B goes to the output and back to A. The post
+    /// processor does not call this. It leaves the state in A's `every_loop_back` slot,
+    /// and `update_state` calls this.
     ///
     /// **Difference from add_state()**:
     /// - `add_state()`: normal forward step (A -> B)
     /// - `add_every_state()`: restart from an 'every' loop
     fn add_every_state(&mut self, state_event: StateEvent);
 
+    /// Slot where a post processor leaves an 'every' loop back for this processor.
+    ///
+    /// Must be this processor's own slot, the same one on every call. A wrapper returns
+    /// its own, not the wrapped processor's, so the loop back reaches the wrapper's
+    /// `add_every_state`.
+    fn every_loop_back(&self) -> &Arc<EveryLoopBack>;
+
+    /// Add the waiting 'every' loop back through `add_every_state`, after growing it so
+    /// this processor's position fits. Does nothing when none is waiting.
+    fn add_waiting_every_state(&mut self) {
+        let waiting = self.every_loop_back().take();
+        if let Some(mut state_event) = waiting {
+            state_event.expand_to_size(self.state_id() + 1);
+            self.add_every_state(state_event);
+        }
+    }
+
     /// Move states from the new list to pending, sorted by timestamp.
+    ///
+    /// Only for `update_state`. Callers use `update_state`, which adds the waiting
+    /// 'every' loop back first.
+    fn move_new_to_pending(&mut self);
+
+    /// Add the waiting 'every' loop back, then move states from the new list to
+    /// pending, sorted by timestamp. Implementors provide `move_new_to_pending` and keep
+    /// this method as it is.
     ///
     /// Called after the add_state() calls and before the next events are processed.
     /// The sort matters for timing. In `A -> B within 5s`, B must be checked in time
     /// order against A, or matches can be wrongly found or missed.
-    fn update_state(&mut self);
+    fn update_state(&mut self) {
+        self.add_waiting_every_state();
+        self.move_new_to_pending();
+    }
 
-    /// Clear state after a full match or after events expire.
+    /// Add the waiting 'every' loop back, then clear state after a full match or after
+    /// events expire. Implementors provide `clear_state` and keep this method as it is.
+    ///
+    /// The loop back goes in first, so a start state sees it in its new list and does
+    /// not set up a second fresh StateEvent next to it.
+    fn reset_state(&mut self) {
+        self.add_waiting_every_state();
+        self.clear_state();
+    }
+
+    /// Clear state after a full match or after events expire. Only for `reset_state`.
     ///
     /// Default behavior:
     /// - Clear the pending list
     /// - A start state with an empty new list sets itself up again with an empty
     ///   StateEvent
     /// - Other states wait for new states from the previous step
-    fn reset_state(&mut self);
+    fn clear_state(&mut self);
 
     // ===== Event Processing =====
 
@@ -209,6 +250,7 @@ mod tests {
         within_time: i64,
         states: Vec<StateEvent>,
         state_changed_flag: std::sync::atomic::AtomicBool,
+        every_loop_back: Arc<EveryLoopBack>,
         init_called: bool,
         add_state_calls: usize,
         add_every_state_calls: usize,
@@ -246,6 +288,7 @@ mod tests {
                 within_time: 0,
                 states: Vec::new(),
                 state_changed_flag: std::sync::atomic::AtomicBool::new(false),
+                every_loop_back: Arc::new(EveryLoopBack::new()),
                 init_called: false,
                 add_state_calls: 0,
                 add_every_state_calls: 0,
@@ -286,11 +329,15 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
-        fn update_state(&mut self) {
+        fn every_loop_back(&self) -> &Arc<EveryLoopBack> {
+            &self.every_loop_back
+        }
+
+        fn move_new_to_pending(&mut self) {
             self.update_state_calls += 1;
         }
 
-        fn reset_state(&mut self) {
+        fn clear_state(&mut self) {
             self.reset_state_calls += 1;
             self.states.clear();
             if self.is_start {
@@ -389,6 +436,21 @@ mod tests {
         let mut processor = MockPreStateProcessor::new(0, true);
         processor.update_state();
         assert_eq!(processor.update_state_calls, 1);
+    }
+
+    #[test]
+    fn test_update_state_adds_waiting_every_loop_back_once() {
+        let mut processor = MockPreStateProcessor::new(2, true);
+        processor.every_loop_back().put(StateEvent::new(1, 0));
+
+        processor.update_state();
+        assert_eq!(processor.add_every_state_calls, 1);
+        assert_eq!(processor.update_state_calls, 1);
+        // Grown so position 2 fits
+        assert_eq!(processor.states[0].stream_event_count(), 3);
+
+        processor.update_state();
+        assert_eq!(processor.add_every_state_calls, 1);
     }
 
     #[test]

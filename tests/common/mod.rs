@@ -841,3 +841,29 @@ pub fn wait_listening(port: u16) {
     }
     panic!("nothing listening on 127.0.0.1:{port} within 10s");
 }
+
+/// Run `work` on a helper thread and wait up to `deadline` for it to finish.
+///
+/// For tests that guard against deadlocks, so a hang fails the test instead of
+/// blocking CI. Panics with a message naming `what` when `work` does not finish in
+/// time. A panic inside `work` is passed on as it is.
+#[allow(dead_code)]
+pub fn run_within_deadline<T: Send + 'static>(
+    what: &str,
+    deadline: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    match rx.recv_timeout(deadline) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{what} did not finish within {deadline:?}, so a thread is stuck")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(handle.join().expect_err("work ended without a result"))
+        }
+    }
+}

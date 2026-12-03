@@ -975,6 +975,7 @@ mod end_to_end_processor_tests {
 
     use eventflux::core::query::input::stream::state::count_post_state_processor::CountPostStateProcessor;
     use eventflux::core::query::input::stream::state::count_pre_state_processor::CountPreStateProcessor;
+    use eventflux::core::query::input::stream::state::every_loop_back::EveryLoopBack;
     use eventflux::core::query::input::stream::state::post_state_processor::PostStateProcessor;
     use eventflux::core::query::input::stream::state::pre_state_processor::PreStateProcessor;
     use eventflux::core::query::input::stream::state::stream_pre_state_processor::StateType;
@@ -989,6 +990,7 @@ mod end_to_end_processor_tests {
         captured: Arc<Mutex<Vec<StateEvent>>>,
         add_state_count: Arc<Mutex<usize>>,
         add_every_state_count: Arc<Mutex<usize>>,
+        every_loop_back: Arc<EveryLoopBack>,
     }
 
     impl CapturingPreStateProcessor {
@@ -998,6 +1000,7 @@ mod end_to_end_processor_tests {
                 captured,
                 add_state_count: Arc::new(Mutex::new(0)),
                 add_every_state_count: Arc::new(Mutex::new(0)),
+                every_loop_back: Arc::new(EveryLoopBack::new()),
             }
         }
     }
@@ -1032,9 +1035,13 @@ mod end_to_end_processor_tests {
             self.captured.lock().unwrap().push(state_event);
         }
 
-        fn update_state(&mut self) {}
+        fn every_loop_back(&self) -> &Arc<EveryLoopBack> {
+            &self.every_loop_back
+        }
 
-        fn reset_state(&mut self) {}
+        fn move_new_to_pending(&mut self) {}
+
+        fn clear_state(&mut self) {}
 
         fn set_within_time(&mut self, _time: i64) {}
 

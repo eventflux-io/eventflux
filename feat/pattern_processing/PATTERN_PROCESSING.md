@@ -91,6 +91,8 @@ struct ProcessorSharedState {
 ```
 Both Pre and Post processors share this state. PostStateProcessor marks state changed without locking PreStateProcessor Arc.
 
+The EVERY loop back avoids locks the same way. In `EVERY (A -> B)`, PostB runs while PreB is locked and sends the match back to PreA, while PostA locks PreB when A matches. If PostB locked PreA, A and B handled on two threads at once would each wait for the other. So PostB leaves the match in PreA's `EveryLoopBack` slot (`every_loop_back.rs`), a lock-free slot that holds one StateEvent, and a newer loop back replaces a waiting one. `update_state()` and `reset_state()` are provided by the `PreStateProcessor` trait and add the waiting loop back first, before the `move_new_to_pending()` or `clear_state()` hook each processor implements. PostB holds PreA weakly, so the loop back does not keep the chain alive.
+
 ---
 
 ## 4. Feature Reference
@@ -147,9 +149,10 @@ Semantics:
 - Only at top level (not nested)
 
 Implementation:
-- `add_every_state()` creates new instance
-- `next_every_state_pre_processor` enables loop-back
-- `new_and_every_state_event_list` manages instances
+- The start state opens a new instance for each event at `CountPreStateProcessor::process_and_return()`
+- `next_every_state_pre_processor` wires the loop back from the last element to the first. The match is left in the first pre processor's `EveryLoopBack` slot, never sent under a lock (see 3.4).
+- `add_every_state()` runs from the first pre processor's `update_state()` or `reset_state()`. It clears the first element's open windows, so a finished match starts fresh.
+- A single element `EVERY e1=A` has no loop back. Its start state restarts by itself, and a loop back to itself would clear the overlapping windows.
 
 ### 4.5 Logical Operators
 
@@ -235,7 +238,8 @@ src/core/query/input/stream/state/
 ├── logical_pre_state_processor.rs   # AND/OR Pre
 ├── logical_post_state_processor.rs  # AND/OR Post
 ├── stream_pre_state.rs              # Three-list state management
-└── shared_processor_state.rs        # Lock-free shared state
+├── shared_processor_state.rs        # Lock-free shared state
+└── every_loop_back.rs               # Lock-free EVERY loop back slot
 ```
 
 Executors:

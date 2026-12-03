@@ -18,6 +18,7 @@
 // src/core/query/input/stream/state/stream_pre_state_processor.rs
 // StreamPreStateProcessor, the default PreStateProcessor for a single stream step
 
+use super::every_loop_back::EveryLoopBack;
 use super::post_state_processor::PostStateProcessor;
 use super::pre_state_processor::PreStateProcessor;
 use super::shared_processor_state::ProcessorSharedState;
@@ -62,7 +63,8 @@ pub enum StateType {
 /// **Flow**:
 /// 1. **init()**: a start state creates an empty StateEvent
 /// 2. **add_state()**: the previous step passes a StateEvent on
-/// 3. **update_state()**: new states move to pending, sorted by timestamp
+/// 3. **update_state()**: the waiting 'every' loop back is added, then new states move
+///    to pending, sorted by timestamp
 /// 4. **process_and_return()**: for each pending StateEvent
 ///    - copy the incoming StreamEvent into it at this step's position
 ///    - check the condition set with `set_condition`. No condition matches everything.
@@ -90,6 +92,10 @@ pub struct StreamPreStateProcessor {
     // Changed flag shared with the PostStateProcessor, so it never has to lock this
     // processor and cannot deadlock
     shared_state: Arc<ProcessorSharedState>,
+
+    // Where a post processor leaves an 'every' loop back, so it never has to lock this
+    // processor. Added in update_state.
+    every_loop_back: Arc<EveryLoopBack>,
 
     stream_event_cloner: Option<StreamEventCloner>,
     state_event_cloner: Option<StateEventCloner>,
@@ -160,6 +166,7 @@ impl StreamPreStateProcessor {
             query_context,
             state: Arc::new(Mutex::new(StreamPreState::new())),
             shared_state: Arc::new(ProcessorSharedState::new()),
+            every_loop_back: Arc::new(EveryLoopBack::new()),
             is_every_pattern: false, // PatternChainBuilder sets it for EVERY
             stream_event_cloner: None,
             state_event_cloner: None,
@@ -370,7 +377,8 @@ impl StreamPreStateProcessor {
         self.next_processor.clone()
     }
 
-    /// Copy this processor. The copy shares the same state lists and changed flag.
+    /// Copy this processor. The copy shares the same state lists, changed flag and
+    /// 'every' loop back slot.
     pub fn clone_stream_processor(&self) -> StreamPreStateProcessor {
         Self {
             state_id: self.state_id,
@@ -380,6 +388,7 @@ impl StreamPreStateProcessor {
             query_context: Arc::clone(&self.query_context),
             state: Arc::clone(&self.state),
             shared_state: Arc::clone(&self.shared_state),
+            every_loop_back: Arc::clone(&self.every_loop_back),
             is_every_pattern: self.is_every_pattern,
             stream_event_cloner: self.stream_event_cloner.clone(),
             state_event_cloner: self.state_event_cloner.clone(),
@@ -411,7 +420,7 @@ impl Processor for StreamPreStateProcessor {
 
     fn clone_processor(&self, query_context: &Arc<EventFluxQueryContext>) -> Box<dyn Processor> {
         // Used for partitions and state restore. The copy shares the state lists, the
-        // changed flag and the condition with this processor.
+        // changed flag, the 'every' loop back slot and the condition with this processor.
         Box::new(Self {
             state_id: self.state_id,
             is_start_state: self.is_start_state,
@@ -420,6 +429,7 @@ impl Processor for StreamPreStateProcessor {
             query_context: Arc::clone(query_context), // takes the new query context
             state: Arc::clone(&self.state),           // shared across clones
             shared_state: Arc::clone(&self.shared_state), // shared across clones
+            every_loop_back: Arc::clone(&self.every_loop_back), // shared across clones
             is_every_pattern: self.is_every_pattern,
             stream_event_cloner: self.stream_event_cloner.clone(),
             state_event_cloner: self.state_event_cloner.clone(),
@@ -487,12 +497,16 @@ impl PreStateProcessor for StreamPreStateProcessor {
         self.add_state(state_event);
     }
 
-    fn update_state(&mut self) {
+    fn every_loop_back(&self) -> &Arc<EveryLoopBack> {
+        &self.every_loop_back
+    }
+
+    fn move_new_to_pending(&mut self) {
         let mut state = self.state.lock().unwrap();
         state.move_new_to_pending();
     }
 
-    fn reset_state(&mut self) {
+    fn clear_state(&mut self) {
         // At the start of an EVERY pattern, pending is kept so the pattern can restart
         // with the states it already has
         let should_skip_reset = self.is_start_state && self.is_every_pattern;

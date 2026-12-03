@@ -16,6 +16,7 @@
  */
 
 // Core pattern processors
+pub mod every_loop_back; // EVERY loop back handed to a pre processor without locking it
 pub mod logical_post_state_processor; // AND/OR PostStateProcessor
 pub mod logical_pre_state_processor; // AND/OR PreStateProcessor
 pub mod post_state_processor; // Trait for the step that handles a match
@@ -41,6 +42,7 @@ pub mod timers; // TimerWheel, meant for absent patterns (NOT operator)
 pub mod util; // EventStore, meant to cut memory use. Not wired in yet.
 
 // Re-export pattern processing types
+pub use every_loop_back::EveryLoopBack;
 pub use logical_post_state_processor::LogicalPostStateProcessor;
 pub use logical_pre_state_processor::{LogicalPreStateProcessor, LogicalType};
 pub use post_state_processor::PostStateProcessor;
