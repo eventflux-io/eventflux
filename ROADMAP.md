@@ -19,8 +19,8 @@ EventFlux is a lightweight Complex Event Processing (CEP) engine written in Rust
 
 ## Current Status
 
-**Test suite**: 3,458 tests passing, 169 ignored, 0 failures (`--features connectors-all`;
-the minimal no-connector build passes 3,243)
+**Test suite**: 3,474 tests passing, 169 ignored, 0 failures (`--features connectors-all`;
+the minimal no-connector build passes 3,259)
 **Architecture**: SQL-first CEP engine with vendored sqlparser-rs fork
 **License**: Apache-2.0
 
@@ -79,7 +79,7 @@ Full pattern/sequence runtime with SQL parser integration.
 - PATTERN/SEQUENCE in JOINs: not supported (explicit error)
 - Indexed access such as `e1[0].price` in SELECT returns NULL, because the selector sees the flattened match and not the StateEvent (#300)
 - Logical groups built into a `PatternChainBuilder` chain never match. Top level AND/OR in SQL works, since it uses a separate path (#301)
-- SEQUENCE does not break on a non-matching event. An event that fails an element filter is skipped, as in PATTERN mode (#57)
+- SEQUENCE does not break on a non-matching event or restart after a match, so it matches like PATTERN without EVERY. An event that fails an element filter is skipped (#57)
 - Event-count WITHIN: blocked (use time-based)
 - A+, A* syntax: rejected by design (unbounded)
 - Absent patterns (NOT ... FOR): not implemented (requires scheduler integration)

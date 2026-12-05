@@ -19,6 +19,7 @@ use super::expression_parser::{parse_expression, ExpressionParserContext};
 use crate::core::config::eventflux_app_context::EventFluxAppContext;
 use crate::core::config::eventflux_query_context::EventFluxQueryContext;
 use crate::core::event::stream::meta_stream_event::MetaStreamEvent;
+use crate::core::event::stream::stream_event::StreamEvent;
 use crate::core::executor::expression_executor::ExpressionExecutor;
 use crate::core::query::input::stream::join::{JoinProcessor, JoinSide, TableJoinProcessor};
 use crate::core::query::output::insert_into_stream_processor::InsertIntoStreamProcessor;
@@ -43,6 +44,7 @@ use std::sync::{Arc, Mutex};
 // use rand; // For generating random names, if not using query name from annotation
 
 use crate::core::event::complex_event::ComplexEvent;
+use crate::core::query::input::stream::state::pattern_chain_builder::StepCondition;
 use crate::core::query::input::stream::state::PostStateProcessor;
 use crate::core::query::input::stream::state::PreStateProcessor;
 
@@ -186,6 +188,45 @@ fn build_filter_processor(
     )?)))
 }
 
+/// Parses a condition that must give BOOL, such as a JOIN ON clause or a pattern
+/// element filter. `clause` names the condition in error messages.
+///
+/// # Errors
+///
+/// Returns an error when the condition does not parse, or does not return BOOL.
+fn parse_bool_condition(
+    expr: &ApiExpression,
+    ctx: &ExpressionParserContext<'_>,
+    clause: &str,
+) -> Result<Box<dyn ExpressionExecutor>, String> {
+    use crate::query_api::definition::attribute::Type as ApiAttributeType;
+
+    let executor = parse_expression(expr, ctx).map_err(|e| format!("{clause}: {e}"))?;
+    let return_type = executor.get_return_type();
+    if return_type != ApiAttributeType::BOOL {
+        return Err(format!(
+            "Query '{}': {clause} must return BOOL, found {return_type:?}",
+            ctx.query_name
+        ));
+    }
+    Ok(executor)
+}
+
+/// Calls `f` on each StreamEvent of a chunk, in order. A chunk is a list of events
+/// linked through `next`. Each event is unlinked before `f` sees it, so cloning it
+/// copies only that one event. Other event kinds are skipped.
+fn for_each_stream_event(
+    mut chunk: Option<Box<dyn ComplexEvent>>,
+    mut f: impl FnMut(&StreamEvent),
+) {
+    while let Some(mut event) = chunk {
+        chunk = event.set_next(None);
+        if let Some(stream_event) = event.as_any().downcast_ref::<StreamEvent>() {
+            f(stream_event);
+        }
+    }
+}
+
 /// One pattern element that an element filter can read.
 struct PatternFilterSource<'a> {
     alias: Option<&'a str>,
@@ -195,50 +236,82 @@ struct PatternFilterSource<'a> {
     position: i32,
 }
 
-/// Builds the executor for a pattern element filter, such as `v > 10` in `e1=A[v > 10]`.
+/// Builds a pattern element filter, such as `v > 10` in `e1=A[v > 10]`.
 ///
 /// `sources` lists the elements the filter may read, in pattern order. The filtered
 /// element itself must be last. Callers pass only the elements before it, so a filter
 /// that names a later element fails here instead of reading an empty slot.
 ///
 /// Column references that name no source, or name the element itself, are pointed at
-/// the incoming event. For a count step like `A[v > 10]{2,3}` that is the newest event
-/// in the step's chain, not the first one.
+/// the incoming event. For a count step like `A{2,3}[v > 10]` that is the newest event
+/// in the step's chain, not the first one. `e1[last]` inside e1's own filter means the
+/// event e1 took before the incoming one, as in Siddhi.
 ///
 /// The executor uses each stream's own attribute indexes, not the offset ones of the
-/// flattened output row. It works on the pattern's StateEvent and also on a plain
-/// StreamEvent of the element's stream.
+/// flattened output row. Returns `StepCondition::Event` when the filter reads only the
+/// incoming event's own columns, so it can run on the plain StreamEvent. Returns
+/// `StepCondition::State` when it reads an earlier element or an indexed event, so it
+/// must run on the pattern's StateEvent.
 ///
 /// # Errors
 ///
-/// Returns an error when the filter does not parse against these sources, or when it
-/// does not return BOOL.
+/// Returns an error when the filter uses an aggregate function such as `count()`,
+/// does not parse against these sources, or does not return BOOL.
 fn build_pattern_element_filter(
     filter: &ApiExpression,
     sources: &[PatternFilterSource<'_>],
     eventflux_app_context: &Arc<EventFluxAppContext>,
     eventflux_query_context: &Arc<EventFluxQueryContext>,
     query_name: &str,
-) -> Result<Arc<dyn ExpressionExecutor>, String> {
+) -> Result<StepCondition, String> {
     use crate::core::util::eventflux_constants::CURRENT;
-    use crate::query_api::definition::attribute::Type as ApiAttributeType;
+    use crate::query_api::expression::indexed_variable::EventIndex;
 
     let own = sources
         .last()
         .ok_or_else(|| format!("Query '{query_name}': pattern filter has no element"))?;
     let own_key = own.alias.unwrap_or(own.stream_id).to_string();
+    let names_own =
+        |id: Option<&str>| id.is_none_or(|id| id == own.stream_id || Some(id) == own.alias);
+    let eventflux_context = eventflux_app_context.get_eventflux_context();
 
     let mut filter = filter.clone();
-    filter.for_each_variable_mut(&mut |v| {
-        let names_self = match v.stream_id.as_deref() {
-            None => true,
-            Some(id) => id == own.stream_id || Some(id) == own.alias,
-        };
-        if names_self && v.stream_index.is_none() {
-            v.stream_id = Some(own_key.clone());
-            v.stream_index = Some(CURRENT);
+    let mut reads_state = false;
+    let mut aggregate = None;
+    filter.for_each_node_mut(&mut |node| match node {
+        ApiExpression::Variable(v) => {
+            if names_own(v.stream_id.as_deref()) && v.stream_index.is_none() {
+                v.stream_id = Some(own_key.clone());
+                v.stream_index = Some(CURRENT);
+            } else {
+                reads_state = true;
+            }
         }
+        ApiExpression::IndexedVariable(iv) => {
+            reads_state = true;
+            // The element's own chain already holds the incoming event as its last one
+            if names_own(iv.stream_id.as_deref()) && iv.index == EventIndex::Last {
+                iv.index = EventIndex::BeforeLast;
+            }
+        }
+        // A filter can run more than once for one event, once per pending state, so an
+        // aggregate would count the same event many times
+        ApiExpression::AttributeFunction(f) if aggregate.is_none() => {
+            if eventflux_context
+                .get_attribute_aggregator_factory(&f.lookup_name())
+                .is_some()
+            {
+                aggregate = Some(f.function_name.clone());
+            }
+        }
+        _ => {}
     });
+    if let Some(name) = aggregate {
+        return Err(format!(
+            "Query '{query_name}': filter on pattern element '{own_key}' uses aggregate \
+             function '{name}', which pattern filters do not support"
+        ));
+    }
 
     // The element itself is inserted last, so it wins over an earlier element that
     // reads the same stream.
@@ -268,15 +341,16 @@ fn build_pattern_element_filter(
         is_mutation_context: false,
     };
 
-    let executor = parse_expression(&filter, &ctx)
-        .map_err(|e| format!("Query '{query_name}': filter on pattern element '{own_key}': {e}"))?;
-    let return_type = executor.get_return_type();
-    if return_type != ApiAttributeType::BOOL {
-        return Err(format!(
-            "Query '{query_name}': filter on pattern element '{own_key}' must return BOOL, found {return_type:?}"
-        ));
-    }
-    Ok(Arc::from(executor))
+    let executor: Arc<dyn ExpressionExecutor> = Arc::from(parse_bool_condition(
+        &filter,
+        &ctx,
+        &format!("filter on pattern element '{own_key}'"),
+    )?);
+    Ok(if reads_state {
+        StepCondition::State(executor)
+    } else {
+        StepCondition::Event(executor)
+    })
 }
 
 /// Builds a QueryRuntime from a parsed query.
@@ -566,9 +640,8 @@ impl QueryParser {
                     let cond_exec = join_stream
                         .on_compare
                         .as_ref()
-                        .map(|expr| parse_expression(expr, &ctx))
-                        .transpose()
-                        .map_err(|e| e.to_string())?;
+                        .map(|expr| parse_bool_condition(expr, &ctx, "JOIN ON condition"))
+                        .transpose()?;
 
                     // A table's own join compiler, such as the JDBC one, tells stream
                     // values from table columns by the stream id. So the stream alias is
@@ -643,25 +716,23 @@ impl QueryParser {
                     };
 
                     let cond_exec = if let Some(expr) = &join_stream.on_compare {
-                        Some(
-                            parse_expression(
-                                expr,
-                                &ExpressionParserContext {
-                                    eventflux_app_context: Arc::clone(eventflux_app_context),
-                                    eventflux_query_context: Arc::clone(&eventflux_query_context),
-                                    stream_meta_map: stream_meta_map.clone(),
-                                    table_meta_map: table_meta_map.clone(),
-                                    window_meta_map: HashMap::new(),
-                                    aggregation_meta_map: HashMap::new(),
-                                    state_meta_map: HashMap::new(),
-                                    stream_positions: stream_positions.clone(),
-                                    default_source: left_id.clone(),
-                                    query_name: &query_name,
-                                    is_mutation_context: false,
-                                },
-                            )
-                            .map_err(|e| e.to_string())?,
-                        )
+                        Some(parse_bool_condition(
+                            expr,
+                            &ExpressionParserContext {
+                                eventflux_app_context: Arc::clone(eventflux_app_context),
+                                eventflux_query_context: Arc::clone(&eventflux_query_context),
+                                stream_meta_map: stream_meta_map.clone(),
+                                table_meta_map: table_meta_map.clone(),
+                                window_meta_map: HashMap::new(),
+                                aggregation_meta_map: HashMap::new(),
+                                state_meta_map: HashMap::new(),
+                                stream_positions: stream_positions.clone(),
+                                default_source: left_id.clone(),
+                                query_name: &query_name,
+                                is_mutation_context: false,
+                            },
+                            "JOIN ON condition",
+                        )?)
                     } else {
                         None
                     };
@@ -700,7 +771,6 @@ impl QueryParser {
                 }
             }
             ApiInputStream::State(state_stream) => {
-                use crate::core::event::complex_event::ComplexEvent;
                 use crate::core::query::input::stream::state::pattern_chain_builder::{
                     PatternChainBuilder as PCB, PatternStepConfig,
                 };
@@ -744,21 +814,17 @@ impl QueryParser {
 
                 impl Processor for PreStateProcessorAdapter {
                     fn process(&self, chunk: Option<Box<dyn ComplexEvent>>) {
-                        if let Some(event) = chunk {
-                            if let Some(stream_event) = event.as_any().downcast_ref::<crate::core::event::stream::stream_event::StreamEvent>() {
-                                // The PreStateProcessor needs an owned event
-                                let se_clone = stream_event.clone();
+                        let mut pre = self.pre_processor.lock().unwrap();
+                        for_each_stream_event(chunk, |stream_event| {
+                            // Update state FIRST. This moves states added through add_state
+                            // to pending, so states forwarded by earlier processors or
+                            // earlier events of this chunk can match.
+                            pre.update_state();
 
-                                let mut pre = self.pre_processor.lock().unwrap();
-
-                                // Update state FIRST. This moves states added through add_state
-                                // to pending, so states forwarded by earlier processors can match.
-                                pre.update_state();
-
-                                // Then match the incoming event against the pending states
-                                let _result = pre.process_and_return(Some(Box::new(se_clone)));
-                            }
-                        }
+                            // Then match the event against the pending states. The
+                            // PreStateProcessor needs an owned event.
+                            pre.process_and_return(Some(Box::new(stream_event.clone())));
+                        });
                     }
 
                     fn next_processor(&self) -> Option<Arc<Mutex<dyn Processor>>> {
@@ -856,24 +922,22 @@ impl QueryParser {
 
                 impl Processor for NElementSameStreamAdapter {
                     fn process(&self, chunk: Option<Box<dyn ComplexEvent>>) {
-                        // Step 1. Update state on ALL processors FIRST, moving forwarded states
-                        // from new_list to pending_list BEFORE this event is processed
-                        for pre in &self.pre_processors {
-                            pre.lock().unwrap().update_state();
-                        }
-
-                        // Step 2. Pass the event to each processor. Only those with pending
-                        // states can match.
-                        if let Some(event) = chunk {
-                            if let Some(stream_event) = event.as_any().downcast_ref::<crate::core::event::stream::stream_event::StreamEvent>() {
-                                for pre in &self.pre_processors {
-                                    let se_clone = stream_event.clone();
-                                    let mut pre_guard = pre.lock().unwrap();
-                                    // No update_state() here, it already ran above
-                                    let _result = pre_guard.process_and_return(Some(Box::new(se_clone)));
-                                }
+                        for_each_stream_event(chunk, |stream_event| {
+                            // Step 1. Update state on ALL processors FIRST, moving forwarded
+                            // states from new_list to pending_list BEFORE this event is
+                            // processed
+                            for pre in &self.pre_processors {
+                                pre.lock().unwrap().update_state();
                             }
-                        }
+
+                            // Step 2. Pass the event to each processor. Only those with
+                            // pending states can match.
+                            for pre in &self.pre_processors {
+                                pre.lock()
+                                    .unwrap()
+                                    .process_and_return(Some(Box::new(stream_event.clone())));
+                            }
+                        });
                     }
 
                     fn next_processor(&self) -> Option<Arc<Mutex<dyn Processor>>> {
@@ -1096,7 +1160,7 @@ impl QueryParser {
                 // filter may read earlier elements. The two sides of a logical pattern
                 // fill in any order, so each side's filter reads only its own event.
                 let is_logical = matches!(pattern_type, PatternType::Logical { .. });
-                let mut element_filters: Vec<Option<Arc<dyn ExpressionExecutor>>> =
+                let mut element_filters: Vec<Option<StepCondition>> =
                     Vec::with_capacity(all_elements.len());
                 for (idx, elem) in all_elements.iter().enumerate() {
                     if elem.has_unsupported_handler {
@@ -1131,6 +1195,11 @@ impl QueryParser {
                 let table_meta_map: HashMap<String, Arc<MetaStreamEvent>> = HashMap::new();
                 let default_source = all_elements[0].stream_id.clone();
 
+                // EVERY only counts when it wraps the whole pattern. Without it the
+                // pattern matches once.
+                let is_every =
+                    matches!(state_stream.state_element.as_ref(), StateElement::Every(_));
+
                 match &pattern_type {
                     PatternType::Sequence(elements) => {
                         // Sequence patterns are built with PatternChainBuilder
@@ -1164,8 +1233,7 @@ impl QueryParser {
                             builder.set_within(within_time);
                         }
 
-                        // EVERY only counts when it wraps the whole pattern
-                        if matches!(state_stream.state_element.as_ref(), StateElement::Every(_)) {
+                        if is_every {
                             builder.set_every(true);
                         }
 
@@ -1240,9 +1308,9 @@ impl QueryParser {
                         is_logical_pattern = true;
 
                         // Logical patterns use a simple processor with a shared buffer
-                        use crate::core::event::stream::stream_event::StreamEvent;
                         use crate::core::event::stream::stream_event_factory::StreamEventFactory;
                         use crate::core::event::value::AttributeValue;
+                        use std::collections::VecDeque;
 
                         let first_junction = stream_junction_map
                             .get(&left.stream_id)
@@ -1252,22 +1320,50 @@ impl QueryParser {
                             .get(&right.stream_id)
                             .ok_or_else(|| format!("Input stream '{}' not found", right.stream_id))?
                             .clone();
+                        let first_len = element_defs[0].abstract_definition.attribute_list.len();
+                        let second_len = element_defs[1].abstract_definition.attribute_list.len();
 
-                        let first_def = first_junction.lock().unwrap().get_stream_definition();
-                        let second_def = second_junction.lock().unwrap().get_stream_definition();
-                        let first_len = first_def.abstract_definition.attribute_list.len();
-                        let second_len = second_def.abstract_definition.attribute_list.len();
+                        // Each side's filter runs on the side's own StreamEvent, so it may
+                        // read only that event's columns
+                        let side_filter = |idx: usize| -> Result<
+                            Option<Arc<dyn ExpressionExecutor>>,
+                            String,
+                        > {
+                            match &element_filters[idx] {
+                                None => Ok(None),
+                                Some(StepCondition::Event(filter)) => Ok(Some(Arc::clone(filter))),
+                                Some(StepCondition::State(_)) => Err(format!(
+                                    "Query '{query_name}': filter on AND/OR pattern element \
+                                     '{}' may read only that element's own columns. Indexed \
+                                     access such as e1[0].v is not supported there.",
+                                    all_elements[idx]
+                                        .alias
+                                        .as_deref()
+                                        .unwrap_or(&all_elements[idx].stream_id)
+                                )),
+                            }
+                        };
 
-                        // State shared by both sides of a logical pattern. AND pairs the
-                        // oldest buffered event of each side, first in first out. OR emits
-                        // every event at once with NULLs for the other side. The output joins
-                        // the first side's attributes, then the second side's, and takes the
-                        // second side's timestamp when it has one. Each side's element
-                        // filter runs before an event is buffered.
+                        // State shared by both sides of a logical pattern. Each side's
+                        // filter runs before an event is kept. OR emits each event at once
+                        // with NULLs for the other side. AND pairs an arriving event with
+                        // the oldest waiting event that fits the other side. The output
+                        // joins the first side's attributes, then the second side's, and
+                        // takes the timestamp of the event that completed the match.
                         struct SharedLogicalState {
                             is_and: bool,
-                            first_buffer: Vec<StreamEvent>,
-                            second_buffer: Vec<StreamEvent>,
+                            /// False without EVERY. The pattern then stops after its
+                            /// first match.
+                            is_every: bool,
+                            /// True once a pattern without EVERY has matched
+                            finished: bool,
+                            /// AND only. Waiting events that fit only the first side,
+                            /// only the second side, or both. At most one of the three
+                            /// holds events at a time, because an arriving event pairs
+                            /// with a waiting one whenever it can.
+                            first_only: VecDeque<StreamEvent>,
+                            second_only: VecDeque<StreamEvent>,
+                            either: VecDeque<StreamEvent>,
                             first_len: usize,
                             second_len: usize,
                             first_filter: Option<Arc<dyn ExpressionExecutor>>,
@@ -1293,76 +1389,73 @@ impl QueryParser {
                                 })
                             }
 
-                            /// Buffers the event on one side when it passes that side's
-                            /// filter, then emits any match it completes
-                            fn accept(&mut self, is_first: bool, event: &StreamEvent) {
-                                if !self.passes(is_first, event) {
+                            /// Takes one event that may fill the first side, the second
+                            /// side, or both, and emits any match it completes. Each event
+                            /// fills at most one side.
+                            ///
+                            /// OR gives the event to the first side it fits. AND pairs it
+                            /// with the oldest waiting event that fits the other side, and
+                            /// keeps it waiting when there is none. An event that fits both
+                            /// sides waits undecided, so a later event can take either side
+                            /// against it. For `e1=S[v > 0] AND e2=S[v > 100]`, 200 then 50
+                            /// gives [50, 200].
+                            fn route(
+                                &mut self,
+                                fits_first: bool,
+                                fits_second: bool,
+                                event: &StreamEvent,
+                            ) {
+                                if self.finished {
                                     return;
                                 }
-                                if is_first {
-                                    self.first_buffer.push(event.clone());
-                                } else {
-                                    self.second_buffer.push(event.clone());
+                                if !self.is_and {
+                                    if fits_first {
+                                        self.emit(Some(event), None, event.timestamp);
+                                    } else if fits_second {
+                                        self.emit(None, Some(event), event.timestamp);
+                                    }
+                                    return;
                                 }
-                                self.try_produce();
-                            }
-
-                            /// Routes an event when both sides read the same stream. Each
-                            /// event fills at most one side. OR takes the first side whose
-                            /// filter passes. AND takes the side with fewer buffered events
-                            /// among those whose filter passes, the first side on a tie, so
-                            /// 1, 2, 3, 4 pairs as [1, 2], [3, 4].
-                            fn accept_same_stream(&mut self, event: &StreamEvent) {
-                                let first_ok = self.passes(true, event);
-                                let second_ok = self.passes(false, event);
-                                let to_first = match (first_ok, second_ok) {
+                                if fits_second {
+                                    let waiting = self
+                                        .first_only
+                                        .pop_front()
+                                        .or_else(|| self.either.pop_front());
+                                    if let Some(first) = waiting {
+                                        self.emit(Some(&first), Some(event), event.timestamp);
+                                        return;
+                                    }
+                                }
+                                if fits_first {
+                                    let waiting = self
+                                        .second_only
+                                        .pop_front()
+                                        .or_else(|| self.either.pop_front());
+                                    if let Some(second) = waiting {
+                                        self.emit(Some(event), Some(&second), event.timestamp);
+                                        return;
+                                    }
+                                }
+                                let wait_on = match (fits_first, fits_second) {
+                                    (true, true) => &mut self.either,
+                                    (true, false) => &mut self.first_only,
+                                    (false, true) => &mut self.second_only,
                                     (false, false) => return,
-                                    (true, false) => true,
-                                    (false, true) => false,
-                                    (true, true) => {
-                                        !self.is_and
-                                            || self.first_buffer.len() <= self.second_buffer.len()
-                                    }
                                 };
-                                if to_first {
-                                    self.first_buffer.push(event.clone());
-                                } else {
-                                    self.second_buffer.push(event.clone());
-                                }
-                                self.try_produce();
+                                wait_on.push_back(event.clone());
                             }
 
-                            fn try_produce(&mut self) {
-                                if self.is_and {
-                                    while !self.first_buffer.is_empty()
-                                        && !self.second_buffer.is_empty()
-                                    {
-                                        let first = self.first_buffer.remove(0);
-                                        let second = self.second_buffer.remove(0);
-                                        self.forward_joined(Some(&first), Some(&second));
-                                    }
-                                } else {
-                                    while !self.first_buffer.is_empty() {
-                                        let first = self.first_buffer.remove(0);
-                                        self.forward_joined(Some(&first), None);
-                                    }
-                                    while !self.second_buffer.is_empty() {
-                                        let second = self.second_buffer.remove(0);
-                                        self.forward_joined(None, Some(&second));
-                                    }
-                                }
-                            }
-
-                            fn forward_joined(
-                                &self,
+                            /// Sends one match downstream, with NULLs for a missing side.
+                            /// Without EVERY this is the last match, so the waiting events
+                            /// are dropped.
+                            fn emit(
+                                &mut self,
                                 first: Option<&StreamEvent>,
                                 second: Option<&StreamEvent>,
+                                timestamp: i64,
                             ) {
                                 let mut event = self.factory.new_instance();
-                                event.timestamp = second
-                                    .map(|s| s.timestamp)
-                                    .or_else(|| first.map(|f| f.timestamp))
-                                    .unwrap_or(0);
+                                event.timestamp = timestamp;
                                 for i in 0..self.first_len {
                                     let val = first
                                         .and_then(|f| f.before_window_data.get(i).cloned())
@@ -1380,17 +1473,26 @@ impl QueryParser {
                                         proc.process(Some(Box::new(event)));
                                     }
                                 }
+                                if !self.is_every {
+                                    self.finished = true;
+                                    self.first_only.clear();
+                                    self.second_only.clear();
+                                    self.either.clear();
+                                }
                             }
                         }
 
                         let shared_state = Arc::new(Mutex::new(SharedLogicalState {
                             is_and: *is_and,
-                            first_buffer: Vec::new(),
-                            second_buffer: Vec::new(),
+                            is_every,
+                            finished: false,
+                            first_only: VecDeque::new(),
+                            second_only: VecDeque::new(),
+                            either: VecDeque::new(),
                             first_len,
                             second_len,
-                            first_filter: element_filters[0].clone(),
-                            second_filter: element_filters[1].clone(),
+                            first_filter: side_filter(0)?,
+                            second_filter: side_filter(1)?,
                             factory: StreamEventFactory::new(first_len + second_len, 0, 0),
                             next_processor: None,
                         }));
@@ -1404,8 +1506,8 @@ impl QueryParser {
                             SameStream,
                         }
 
-                        // Subscribes to a stream and hands its StreamEvents to the shared
-                        // state, which filters, buffers and produces output.
+                        // Subscribes to a stream and hands each of its StreamEvents to the
+                        // shared state, which filters, buffers and produces output.
                         struct LogicalSideProcessor {
                             shared: Arc<Mutex<SharedLogicalState>>,
                             side: LogicalSide,
@@ -1427,19 +1529,19 @@ impl QueryParser {
 
                         impl Processor for LogicalSideProcessor {
                             fn process(&self, chunk: Option<Box<dyn ComplexEvent>>) {
-                                if let Some(ce) = chunk {
-                                    if let Some(se) = ce.as_any().downcast_ref::<StreamEvent>() {
-                                        if let Ok(mut state) = self.shared.lock() {
-                                            match self.side {
-                                                LogicalSide::First => state.accept(true, se),
-                                                LogicalSide::Second => state.accept(false, se),
-                                                LogicalSide::SameStream => {
-                                                    state.accept_same_stream(se)
-                                                }
-                                            }
+                                let Ok(mut state) = self.shared.lock() else {
+                                    return;
+                                };
+                                for_each_stream_event(chunk, |se| {
+                                    let (fits_first, fits_second) = match self.side {
+                                        LogicalSide::First => (state.passes(true, se), false),
+                                        LogicalSide::Second => (false, state.passes(false, se)),
+                                        LogicalSide::SameStream => {
+                                            (state.passes(true, se), state.passes(false, se))
                                         }
-                                    }
-                                }
+                                    };
+                                    state.route(fits_first, fits_second, se);
+                                });
                             }
 
                             fn next_processor(&self) -> Option<Arc<Mutex<dyn Processor>>> {

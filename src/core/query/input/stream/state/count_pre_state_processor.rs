@@ -18,6 +18,7 @@
 // count_pre_state_processor.rs - count quantifier matching (A{n}, A{m,n}, A+, A*, A?)
 
 use super::every_loop_back::EveryLoopBack;
+use super::pattern_chain_builder::StepCondition;
 use super::post_state_processor::PostStateProcessor;
 use super::pre_state_processor::PreStateProcessor;
 use super::shared_processor_state::ProcessorSharedState;
@@ -26,12 +27,40 @@ use crate::core::config::eventflux_app_context::EventFluxAppContext;
 use crate::core::config::eventflux_query_context::EventFluxQueryContext;
 use crate::core::event::complex_event::ComplexEvent;
 use crate::core::event::state::state_event::StateEvent;
+use crate::core::event::value::AttributeValue;
+use crate::core::executor::expression_executor::ExpressionExecutor;
 use std::sync::{Arc, Mutex};
+
+/// True when `filter` returns `Bool(true)` for `event`. NULL and every other value
+/// count as false.
+fn filter_passes(filter: &dyn ExpressionExecutor, event: &dyn ComplexEvent) -> bool {
+    matches!(
+        filter.execute(Some(event)),
+        Some(AttributeValue::Bool(true))
+    )
+}
+
+/// True when a `StepCondition::State` filter passes for `state_event`, which already
+/// holds the incoming event at this step's position.
+///
+/// While the filter runs, the StateEvent timestamp is `event_timestamp`, so
+/// `eventTimestamp()` reads the incoming event. The old timestamp is put back after.
+fn state_filter_passes(
+    filter: &dyn ExpressionExecutor,
+    state_event: &mut StateEvent,
+    event_timestamp: i64,
+) -> bool {
+    let timestamp = state_event.get_timestamp();
+    state_event.set_timestamp(event_timestamp);
+    let passes = filter_passes(filter, state_event);
+    state_event.set_timestamp(timestamp);
+    passes
+}
 
 /// Pre processor for count quantifier steps such as A{3}, A{2,5}, A+, A* and A?.
 ///
 /// Wraps a StreamPreStateProcessor. Each arriving event is chained onto every pending
-/// StateEvent at this position. A StateEvent is sent to the post processor each time
+/// StateEvent at this position, unless the step's element filter rejects it. A StateEvent is sent to the post processor each time
 /// its count is in `[min_count, max_count]`, and it leaves the pending list once it
 /// reaches `max_count`. At an EVERY start state, each new event also opens its own
 /// overlapping window.
@@ -39,6 +68,9 @@ pub struct CountPreStateProcessor {
     min_count: usize,
     max_count: usize,
     pub stream_processor: StreamPreStateProcessor,
+
+    /// Element filter of this step. None takes every event.
+    condition: Option<StepCondition>,
 
     // This processor's own 'every' loop back slot, not the wrapped processor's, so a
     // loop back goes through this processor's add_every_state
@@ -65,8 +97,14 @@ impl CountPreStateProcessor {
                 app_context,
                 query_context,
             ),
+            condition: None,
             every_loop_back: Arc::new(EveryLoopBack::new()),
         }
+    }
+
+    /// Set the element filter of this step, replacing any set before
+    pub fn set_condition(&mut self, condition: StepCondition) {
+        self.condition = Some(condition);
     }
 
     pub fn get_min_count(&self) -> usize {
@@ -162,6 +200,19 @@ impl PreStateProcessor for CountPreStateProcessor {
             None => return None,
         };
 
+        // A filter on the event alone gives the same answer for every pending state, so
+        // check it once. A failing event changes nothing at this step.
+        let state_filter = match &self.condition {
+            Some(StepCondition::Event(filter)) => {
+                if !filter_passes(filter.as_ref(), stream_event) {
+                    return None;
+                }
+                None
+            }
+            Some(StepCondition::State(filter)) => Some(Arc::clone(filter)),
+            None => None,
+        };
+
         let state_id = self.stream_processor.state_id();
 
         let is_every_start =
@@ -223,14 +274,16 @@ impl PreStateProcessor for CountPreStateProcessor {
             let cloned_stream = stream_cloner.copy_stream_event(stream_event);
             state_event.add_event(state_id, cloned_stream);
 
-            // The element filter sees the event at its position, after the events this
-            // step already holds. When it fails, take the event back out and keep the
-            // state pending as it was, so a later event can still match.
-            if !self.stream_processor.matches_condition(&state_event) {
-                state_event.remove_last_event(state_id);
-                let mut state_guard = self.stream_processor.state.lock().unwrap();
-                state_guard.get_pending_list_mut().push_back(state_event);
-                continue;
+            // A state filter sees the event at its position, after the events this step
+            // already holds. When it fails, take the event back out and keep the state
+            // pending as it was, so a later event can still match.
+            if let Some(filter) = &state_filter {
+                if !state_filter_passes(filter.as_ref(), &mut state_event, stream_event.timestamp) {
+                    state_event.remove_last_event(state_id);
+                    let mut state_guard = self.stream_processor.state.lock().unwrap();
+                    state_guard.get_pending_list_mut().push_back(state_event);
+                    continue;
+                }
             }
 
             let count = self.count_events_in_chain(&state_event);
@@ -272,8 +325,7 @@ impl PreStateProcessor for CountPreStateProcessor {
         // 1. is_every_start is true, so this is the start state of an EVERY pattern
         // 2. any_existing_had_events is true, so earlier windows already held events
         //    here. If they were empty, this is the first event and nothing overlaps yet.
-        //
-        // 3. the event passes the element filter
+        // 3. the event passes the element filter. An event filter was checked above.
         //
         // The new window holds only this event (count 1) and then grows on its own.
         if is_every_start && any_existing_had_events {
@@ -282,7 +334,10 @@ impl PreStateProcessor for CountPreStateProcessor {
             let cloned_for_new_window = stream_cloner.copy_stream_event(stream_event);
             new_window.add_event(state_id, cloned_for_new_window);
 
-            if self.stream_processor.matches_condition(&new_window) {
+            let passes = state_filter.as_ref().is_none_or(|filter| {
+                state_filter_passes(filter.as_ref(), &mut new_window, stream_event.timestamp)
+            });
+            if passes {
                 // Emits right away only when min_count is 0 or 1
                 let new_window_count = 1;
                 if new_window_count >= self.min_count && new_window_count <= self.max_count {
@@ -2105,20 +2160,31 @@ mod tests {
         );
     }
 
-    /// A failing element filter leaves the chain and the EVERY windows untouched.
-    /// EVERY A[ts % 200 == 0]{2}: 100 and 300 fail, so the only match is [200, 400].
-    #[test]
-    fn test_condition_skips_failing_events() {
+    /// Test filter that passes when its function returns true for the event
+    #[derive(Debug, Clone)]
+    struct FnFilter(fn(&dyn ComplexEvent) -> bool);
+
+    impl ExpressionExecutor for FnFilter {
+        fn execute(&self, event: Option<&dyn ComplexEvent>) -> Option<AttributeValue> {
+            event.map(|e| AttributeValue::Bool((self.0)(e)))
+        }
+
+        fn get_return_type(&self) -> crate::query_api::definition::attribute::Type {
+            crate::query_api::definition::attribute::Type::BOOL
+        }
+
+        fn clone_executor(&self, _ctx: &Arc<EventFluxAppContext>) -> Box<dyn ExpressionExecutor> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// Runs EVERY A{2} over A at 100, 200, 300, 400 with `condition` and returns the
+    /// timestamps of each emitted chain
+    fn run_every_pair_with(condition: StepCondition) -> Vec<Vec<i64>> {
         use crate::core::event::stream::stream_event::StreamEvent;
-        use crate::core::util::eventflux_constants::CURRENT;
 
         let (mut pre_proc, _, tracker) = create_every_tracked_processors(2, 2);
-        pre_proc.stream_processor.set_condition(|state_event| {
-            state_event
-                .get_stream_event_by_position(&[0, CURRENT, 0, 0])
-                .is_some_and(|e| e.timestamp % 200 == 0)
-        });
-
+        pre_proc.set_condition(condition);
         pre_proc.add_state(StateEvent::new(1, 0));
         pre_proc.update_state();
 
@@ -2126,16 +2192,38 @@ mod tests {
             pre_proc.process_and_return(Some(Box::new(StreamEvent::new(ts, 0, 0, 0))));
         }
 
-        let outputs = tracker.get_outputs();
-        assert_eq!(outputs.len(), 1, "only [200, 400] should match");
-        let first = outputs[0].get_stream_event(0).expect("event at position 0");
-        assert_eq!(first.timestamp, 200);
-        let second = first
-            .next
-            .as_ref()
-            .and_then(|n| n.as_any().downcast_ref::<StreamEvent>())
-            .expect("second event in chain");
-        assert_eq!(second.timestamp, 400);
-        assert!(second.next.is_none());
+        tracker
+            .get_outputs()
+            .iter()
+            .map(|out| out.get_event_chain(0).iter().map(|e| e.timestamp).collect())
+            .collect()
+    }
+
+    /// An event filter runs on the incoming StreamEvent. 100 and 300 fail, so they
+    /// join no chain and open no EVERY window. The only match is [200, 400].
+    #[test]
+    fn test_event_condition_skips_failing_events() {
+        let filter = FnFilter(|e| {
+            e.as_any()
+                .downcast_ref::<crate::core::event::stream::stream_event::StreamEvent>()
+                .is_some_and(|se| se.timestamp % 200 == 0)
+        });
+        assert_eq!(
+            run_every_pair_with(StepCondition::Event(Arc::new(filter))),
+            vec![vec![200, 400]]
+        );
+    }
+
+    /// A state filter runs on the StateEvent, with the StateEvent timestamp set to the
+    /// incoming event's, and a failing event is taken back out of the chain
+    #[test]
+    fn test_state_condition_skips_failing_events() {
+        let filter = FnFilter(|e| {
+            e.as_any().downcast_ref::<StateEvent>().is_some() && e.get_timestamp() % 200 == 0
+        });
+        assert_eq!(
+            run_every_pair_with(StepCondition::State(Arc::new(filter))),
+            vec![vec![200, 400]]
+        );
     }
 }

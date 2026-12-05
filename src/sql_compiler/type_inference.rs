@@ -138,6 +138,11 @@ fn get_function_signature(name: &str) -> Option<&'static FunctionSignature> {
         }),
         FunctionSignature::new("min", 1, |args| Ok(args[0])),
         FunctionSignature::new("max", 1, |args| Ok(args[0])),
+        FunctionSignature::new("minforever", 1, |args| Ok(args[0])),
+        FunctionSignature::new("maxforever", 1, |args| Ok(args[0])),
+        // first keeps the first value it saw and last the newest, so both keep its type
+        FunctionSignature::new("first", 1, |args| Ok(args[0])),
+        FunctionSignature::new("last", 1, |args| Ok(args[0])),
         // distinctCount counts unique values
         FunctionSignature::new("distinctcount", 1, |_| Ok(AttributeType::LONG)),
         // stdDev is the standard deviation, always a DOUBLE

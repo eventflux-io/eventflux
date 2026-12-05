@@ -525,15 +525,7 @@ pub fn parse_expression(
                 arg_execs.push(parse_expression(arg_expr, context)?);
             }
 
-            let function_lookup_name = if let Some(ns) = &api_func.extension_namespace {
-                if ns.is_empty() {
-                    api_func.function_name.clone()
-                } else {
-                    format!("{}:{}", ns, api_func.function_name)
-                }
-            } else {
-                api_func.function_name.clone()
-            };
+            let function_lookup_name = api_func.lookup_name();
 
             // Functions built here directly instead of through a registered factory. Note
             // that `event` and `allEvents` ignore their argument and always read position 0.

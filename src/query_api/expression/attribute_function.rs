@@ -44,6 +44,15 @@ impl AttributeFunction {
             parameters,
         }
     }
+
+    /// The name functions are registered under. `ns:name` with a namespace, otherwise
+    /// just `name`. An empty namespace counts as none.
+    pub fn lookup_name(&self) -> String {
+        match self.extension_namespace.as_deref() {
+            Some(ns) if !ns.is_empty() => format!("{ns}:{}", self.function_name),
+            _ => self.function_name.clone(),
+        }
+    }
 }
 
 // The namespace and name are plain fields today. If a shared Extension trait is added,

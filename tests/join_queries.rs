@@ -117,15 +117,19 @@ fn setup_context() -> (
 }
 
 fn build_join_query(join_type: JoinType) -> Query {
-    let left =
-        SingleInputStream::new_basic("LeftStream".to_string(), false, false, None, Vec::new());
-    let right =
-        SingleInputStream::new_basic("RightStream".to_string(), false, false, None, Vec::new());
     let cond = Expression::compare(
         Expression::Variable(Variable::new("id".to_string()).of_stream("LeftStream".to_string())),
         CompareOp::Equal,
         Expression::Variable(Variable::new("id".to_string()).of_stream("RightStream".to_string())),
     );
+    build_join_query_on(join_type, cond)
+}
+
+fn build_join_query_on(join_type: JoinType, cond: Expression) -> Query {
+    let left =
+        SingleInputStream::new_basic("LeftStream".to_string(), false, false, None, Vec::new());
+    let right =
+        SingleInputStream::new_basic("RightStream".to_string(), false, false, None, Vec::new());
     let input = InputStream::join_stream(left, join_type, right, Some(cond), None, None, None);
     let mut selector = Selector::new();
     selector.selection_list = vec![
@@ -152,6 +156,26 @@ fn build_join_query(join_type: JoinType) -> Query {
         .from(input)
         .select(selector)
         .out_stream(out_stream)
+}
+
+/// The runtime rejects a non-BOOL ON condition from the query API, which skips the
+/// SQL type checker
+#[test]
+fn test_parse_join_rejects_non_bool_on() {
+    let (app_ctx, junctions) = setup_context();
+    let cond =
+        Expression::Variable(Variable::new("id".to_string()).of_stream("LeftStream".to_string()));
+    let q = build_join_query_on(JoinType::InnerJoin, cond);
+    let err = QueryParser::parse_query_test(
+        &q,
+        &app_ctx,
+        &junctions,
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+    )
+    .expect_err("an INT ON condition should be rejected");
+    assert!(err.contains("BOOL"), "unexpected error: {err}");
 }
 
 #[test]

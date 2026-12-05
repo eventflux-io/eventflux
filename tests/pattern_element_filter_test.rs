@@ -145,6 +145,63 @@ async fn filter_on_count_step_checks_each_event() {
 }
 
 #[tokio::test]
+async fn filter_on_grouped_count_step() {
+    // The filter after (e1=A){2} filters A like e1=A{2}[v > 10]
+    let app = format!(
+        "{AB}INSERT INTO Out SELECT e2.v AS b \
+         FROM PATTERN ((e1=A){{2}}[v > 10] -> e2=B);\n"
+    );
+    let runner = AppRunner::new(&app, "Out").await;
+    runner.send("A", vec![int(1)]);
+    runner.send("A", vec![int(2)]);
+    runner.send("B", vec![int(9)]);
+    assert!(runner.shutdown().is_empty());
+}
+
+#[tokio::test]
+async fn last_in_own_count_filter_is_previous_event() {
+    // Inside e1's own filter, e1[last] is the event e1 took before the one checked
+    let app = format!(
+        "{AB}INSERT INTO Out SELECT e2.v AS b \
+         FROM PATTERN (e1=A{{3}}[e1[last].v IS NULL OR v > e1[last].v] -> e2=B);\n"
+    );
+    let rising = AppRunner::new(&app, "Out").await;
+    for v in [1, 2, 3] {
+        rising.send("A", vec![int(v)]);
+    }
+    rising.send("B", vec![int(9)]);
+    assert_eq!(rising.shutdown(), vec![vec![int(9)]]);
+
+    let falling = AppRunner::new(&app, "Out").await;
+    for v in [3, 2, 1] {
+        falling.send("A", vec![int(v)]);
+    }
+    falling.send("B", vec![int(9)]);
+    assert!(falling.shutdown().is_empty());
+}
+
+#[tokio::test]
+async fn event_timestamp_in_filter_reads_incoming_event() {
+    let runner = AppRunner::new(
+        &ab_app("PATTERN (e1=A[eventTimestamp() > 0] -> e2=B[eventTimestamp() > e1.v])"),
+        "Out",
+    )
+    .await;
+    runner.send_with_ts("A", 1000, vec![int(1500)]);
+    runner.send_with_ts("B", 1200, vec![int(1)]);
+    runner.send_with_ts("B", 2000, vec![int(2)]);
+    assert_eq!(runner.shutdown(), vec![row(Some(1500), Some(2))]);
+}
+
+#[tokio::test]
+async fn filter_checks_every_event_of_a_batch() {
+    let runner = AppRunner::new(&ab_app("PATTERN (e1=A[v > 10] -> e2=B)"), "Out").await;
+    runner.send_batch("A", vec![vec![int(5)], vec![int(15)]]);
+    runner.send("B", vec![int(1)]);
+    assert_eq!(runner.shutdown(), vec![row(Some(15), Some(1))]);
+}
+
+#[tokio::test]
 async fn is_not_null_filter_picks_next_event() {
     // Unlike WHERE, an element filter changes which event the pattern takes
     let app = "\
@@ -203,7 +260,11 @@ async fn same_stream_elements_with_filters() {
 
 #[tokio::test]
 async fn or_pattern_filters() {
-    let runner = AppRunner::new(&ab_app("PATTERN (e1=A[v > 5] OR e2=B[v > 5])"), "Out").await;
+    let runner = AppRunner::new(
+        &ab_app("PATTERN (EVERY (e1=A[v > 5] OR e2=B[v > 5]))"),
+        "Out",
+    )
+    .await;
     runner.send("A", vec![int(1)]);
     runner.send("B", vec![int(2)]);
     runner.send("A", vec![int(6)]);
@@ -225,6 +286,30 @@ async fn and_pattern_filters() {
     assert_eq!(runner.shutdown(), vec![row(Some(6), Some(7))]);
 }
 
+#[tokio::test]
+async fn logical_pattern_without_every_matches_once() {
+    let and = AppRunner::new(&ab_app("PATTERN (e1=A AND e2=B)"), "Out").await;
+    for (stream, v) in [("A", 1), ("B", 2), ("A", 3), ("B", 4)] {
+        and.send(stream, vec![int(v)]);
+    }
+    assert_eq!(and.shutdown(), vec![row(Some(1), Some(2))]);
+
+    let or = AppRunner::new(&ab_app("PATTERN (e1=A OR e2=B)"), "Out").await;
+    or.send("B", vec![int(1)]);
+    or.send("A", vec![int(2)]);
+    assert_eq!(or.shutdown(), vec![row(None, Some(1))]);
+}
+
+#[tokio::test]
+async fn logical_pattern_reads_every_event_of_a_batch() {
+    let runner = AppRunner::new(&s_app("EVERY (e1=S AND e2=S)"), "Out").await;
+    runner.send_batch("S", (1..=4).map(|v| vec![int(v)]).collect());
+    assert_eq!(
+        runner.shutdown(),
+        vec![row(Some(1), Some(2)), row(Some(3), Some(4))]
+    );
+}
+
 const S_APP: &str = "CREATE STREAM S (v INT);\n";
 
 fn s_app(pattern: &str) -> String {
@@ -233,7 +318,7 @@ fn s_app(pattern: &str) -> String {
 
 #[tokio::test]
 async fn same_stream_or_uses_each_event_once() {
-    let runner = AppRunner::new(&s_app("e1=S OR e2=S"), "Out").await;
+    let runner = AppRunner::new(&s_app("EVERY (e1=S OR e2=S)"), "Out").await;
     for v in 1..=3 {
         runner.send("S", vec![int(v)]);
     }
@@ -245,7 +330,7 @@ async fn same_stream_or_uses_each_event_once() {
 
 #[tokio::test]
 async fn same_stream_and_uses_each_event_once() {
-    let runner = AppRunner::new(&s_app("e1=S AND e2=S"), "Out").await;
+    let runner = AppRunner::new(&s_app("EVERY (e1=S AND e2=S)"), "Out").await;
     for v in 1..=4 {
         runner.send("S", vec![int(v)]);
     }
@@ -257,7 +342,7 @@ async fn same_stream_and_uses_each_event_once() {
 
 #[tokio::test]
 async fn same_stream_or_routes_by_filter() {
-    let runner = AppRunner::new(&s_app("e1=S[v > 10] OR e2=S[v < 0]"), "Out").await;
+    let runner = AppRunner::new(&s_app("EVERY (e1=S[v > 10] OR e2=S[v < 0])"), "Out").await;
     for v in [5, 20, -1, 0] {
         runner.send("S", vec![int(v)]);
     }
@@ -269,7 +354,8 @@ async fn same_stream_or_routes_by_filter() {
 
 #[tokio::test]
 async fn same_stream_and_routes_by_filter() {
-    let runner = AppRunner::new(&s_app("e1=S[v > 10] AND e2=S[v < 0]"), "Out").await;
+    // Each side's events pair in arrival order
+    let runner = AppRunner::new(&s_app("EVERY (e1=S[v > 10] AND e2=S[v < 0])"), "Out").await;
     for v in [20, 30, 5, -1, -2] {
         runner.send("S", vec![int(v)]);
     }
@@ -277,6 +363,22 @@ async fn same_stream_and_routes_by_filter() {
         runner.shutdown(),
         vec![row(Some(20), Some(-1)), row(Some(30), Some(-2))]
     );
+}
+
+#[tokio::test]
+async fn same_stream_and_with_overlapping_filters_ignores_order() {
+    // 200 fits both sides, so it waits undecided and 50 takes e1 against it
+    for order in [[200, 50], [50, 200]] {
+        let runner = AppRunner::new(&s_app("e1=S[v > 0] AND e2=S[v > 100]"), "Out").await;
+        for v in order {
+            runner.send("S", vec![int(v)]);
+        }
+        assert_eq!(
+            runner.shutdown(),
+            vec![row(Some(50), Some(200))],
+            "order {order:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -305,6 +407,30 @@ async fn filter_reading_later_element_is_rejected() {
 async fn logical_filter_reading_other_side_is_rejected() {
     let err = compile_error(&ab_app("PATTERN (e1=A AND e2=B[v > e1.v])")).await;
     assert!(err.contains("e1"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn indexed_access_in_logical_filter_is_rejected() {
+    let err = compile_error(&ab_app("PATTERN (e1=A[e1[0].v > 5] OR e2=B)")).await;
+    assert!(err.contains("Indexed access"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn aggregate_in_pattern_filter_is_rejected() {
+    let err = compile_error(&ab_app("PATTERN (EVERY (e1=A -> e2=B[count() >= 2]))")).await;
+    assert!(err.contains("aggregate"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn filter_on_multi_stream_group_is_rejected() {
+    let err = compile_error(&ab_app("PATTERN ((e1=A -> e2=B){2}[v > 1])")).await;
+    assert!(err.contains("single stream"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn count_inside_logical_is_rejected_not_panicking() {
+    let err = compile_error(&ab_app("PATTERN (e1=A{2} AND e2=B)")).await;
+    assert!(err.contains("single stream"), "unexpected error: {err}");
 }
 
 #[tokio::test]

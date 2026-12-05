@@ -1172,17 +1172,17 @@ async fn pattern_logical_and_same_stream_sql() {
         SELECT e1.price AS p1, e2.price AS p2\n\
         FROM PATTERN (e1=Trades AND e2=Trades);\n";
     let runner = AppRunner::new(app, "Out").await;
-    // With one stream on both sides, each trade fills one side, so trades pair up
-    // without reuse
+    // With one stream on both sides, each trade fills one side, so the first two
+    // trades pair up. Without EVERY the pattern then stops.
     for price in [100.0, 110.0, 120.0, 130.0, 140.0] {
         runner.send("Trades", vec![AttributeValue::Double(price)]);
     }
     let out = runner.shutdown();
     assert_eq!(
         out,
-        vec![
-            vec![AttributeValue::Double(100.0), AttributeValue::Double(110.0)],
-            vec![AttributeValue::Double(120.0), AttributeValue::Double(130.0)],
-        ]
+        vec![vec![
+            AttributeValue::Double(100.0),
+            AttributeValue::Double(110.0)
+        ]]
     );
 }

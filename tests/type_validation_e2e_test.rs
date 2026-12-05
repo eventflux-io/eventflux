@@ -555,3 +555,19 @@ fn test_valid_join_on_and_pattern_filters() {
     let result = parse(sql);
     assert!(result.is_ok(), "Error: {:?}", result.err());
 }
+
+/// first, last, minforever and maxforever keep their argument's type, so ON can use
+/// them in comparisons and as BOOL operands
+#[test]
+fn test_join_on_with_first_last_forever_aggregates() {
+    let sql = "\
+        CREATE STREAM L (id INT, ok BOOL, name STRING);\n\
+        CREATE STREAM R (id INT, name STRING);\n\
+        INSERT INTO Out\n\
+        SELECT L.id AS a\n\
+        FROM L WINDOW('length', 5) JOIN R WINDOW('length', 5)\n\
+        ON last(L.ok) AND first(L.name) = R.name AND minforever(L.id) <= maxforever(R.id);\n";
+
+    let result = parse(sql);
+    assert!(result.is_ok(), "Error: {:?}", result.err());
+}
