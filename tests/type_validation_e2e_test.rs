@@ -493,3 +493,65 @@ fn test_valid_stream_in_pattern() {
         result.err()
     );
 }
+
+/// JOIN ON must give BOOL. An INT column alone is rejected.
+#[test]
+fn test_join_on_non_boolean_rejected() {
+    let sql = "\
+        CREATE STREAM L (id INT);\n\
+        CREATE STREAM R (id INT);\n\
+        INSERT INTO Out\n\
+        SELECT L.id AS a\n\
+        FROM L JOIN R ON L.id;\n";
+
+    let err = parse(sql).expect_err("INT JOIN ON condition should be rejected");
+    assert!(format!("{err:?}").contains("ON clause"), "{err:?}");
+}
+
+/// A pattern element filter must give BOOL
+#[test]
+fn test_pattern_filter_non_boolean_rejected() {
+    let sql = "\
+        CREATE STREAM A (v INT);\n\
+        CREATE STREAM B (v INT);\n\
+        INSERT INTO Out\n\
+        SELECT e1.v AS a\n\
+        FROM PATTERN (e1=A[v] -> e2=B);\n";
+
+    let err = parse(sql).expect_err("INT pattern filter should be rejected");
+    assert!(format!("{err:?}").contains("Pattern filter"), "{err:?}");
+}
+
+/// Filters inside logical and count elements are checked too
+#[test]
+fn test_nested_pattern_filters_non_boolean_rejected() {
+    for pattern in ["e1=A OR e2=B[v * 2]", "e1=A{2}[v] -> e2=B"] {
+        let sql = format!(
+            "CREATE STREAM A (v INT);\n\
+             CREATE STREAM B (v INT);\n\
+             INSERT INTO Out\n\
+             SELECT e1.v AS a\n\
+             FROM PATTERN ({pattern});\n"
+        );
+        assert!(parse(&sql).is_err(), "{pattern} should be rejected");
+    }
+}
+
+/// Valid JOIN ON and pattern filters, including a reference to an earlier element
+#[test]
+fn test_valid_join_on_and_pattern_filters() {
+    let sql = "\
+        CREATE STREAM L (id INT);\n\
+        CREATE STREAM R (id INT);\n\
+        CREATE STREAM A (v INT);\n\
+        CREATE STREAM B (v INT);\n\
+        INSERT INTO Out1\n\
+        SELECT L.id AS a\n\
+        FROM L JOIN R ON L.id = R.id;\n\
+        INSERT INTO Out2\n\
+        SELECT e1.v AS a\n\
+        FROM PATTERN (e1=A[v > 10] -> e2=B[v > e1.v AND e2.v < 100]);\n";
+
+    let result = parse(sql);
+    assert!(result.is_ok(), "Error: {:?}", result.err());
+}

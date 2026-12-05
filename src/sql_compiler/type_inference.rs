@@ -1030,6 +1030,47 @@ impl<'a> TypeInferenceEngine<'a> {
         }
     }
 
+    /// Check that every pattern element filter, such as `v > 10` in `e1=A[v > 10]`,
+    /// gives a BOOL. An unqualified column is looked up on the element's own stream.
+    fn validate_pattern_filters(
+        &self,
+        element: &crate::query_api::execution::query::input::state::StateElement,
+    ) -> Result<(), TypeError> {
+        use crate::query_api::execution::query::input::handler::StreamHandler;
+        use crate::query_api::execution::query::input::state::StateElement;
+
+        let single = match element {
+            StateElement::Stream(s) => s.get_single_input_stream(),
+            StateElement::Count(c) => c.stream_state_element.get_single_input_stream(),
+            StateElement::AbsentStream(a) => a.stream_state_element.get_single_input_stream(),
+            StateElement::Every(every) => {
+                return self.validate_pattern_filters(&every.state_element)
+            }
+            StateElement::Next(next) => {
+                self.validate_pattern_filters(&next.state_element)?;
+                return self.validate_pattern_filters(&next.next_state_element);
+            }
+            StateElement::Logical(logical) => {
+                self.validate_pattern_filters(&logical.stream_state_element_1)?;
+                return self.validate_pattern_filters(&logical.stream_state_element_2);
+            }
+        };
+
+        let mut own = Vec::new();
+        Self::collect_from_single_stream(single, &mut own);
+        let context = TypeContext::from_streams(own);
+        for handler in single.get_stream_handlers() {
+            if let StreamHandler::Filter(filter) = handler {
+                self.validate_boolean_expression(
+                    &filter.filter_expression,
+                    &context,
+                    "Pattern filter",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Append the stream id, then its alias if any. Skips names already in the list.
     fn collect_from_single_stream(
         single: &crate::query_api::execution::query::input::stream::single_input_stream::SingleInputStream,
@@ -1052,11 +1093,12 @@ impl<'a> TypeInferenceEngine<'a> {
     ///
     /// Checks:
     /// - WHERE gives BOOL, on a single stream, JOIN or pattern input
+    /// - JOIN ON gives BOOL
+    /// - every pattern element filter, such as `e1=A[v > 10]`, gives BOOL
     /// - HAVING gives BOOL
     ///
-    /// Join and pattern aliases of the query resolve. JOIN ON conditions, per element
-    /// pattern filters such as `e1=A[v > 10]` and the SELECT list are not checked here.
-    /// The select expressions are typed later, when output streams are built.
+    /// Join and pattern aliases of the query resolve. The SELECT list is not checked
+    /// here. The select expressions are typed later, when output streams are built.
     ///
     /// # Errors
     ///
@@ -1090,6 +1132,17 @@ impl<'a> TypeInferenceEngine<'a> {
             }
             if let Some(filter) = input.join_or_pattern_filter() {
                 engine.validate_boolean_expression(filter, &context, "WHERE")?;
+            }
+            match input {
+                InputStream::Join(join) => {
+                    if let Some(on) = &join.on_compare {
+                        engine.validate_boolean_expression(on, &context, "ON")?;
+                    }
+                }
+                InputStream::State(state) => {
+                    engine.validate_pattern_filters(&state.state_element)?;
+                }
+                InputStream::Single(_) => {}
             }
         }
 
