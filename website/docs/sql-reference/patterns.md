@@ -184,6 +184,13 @@ SELECT e1.price AS p1, e2.price AS p2
 FROM PATTERN (e1=Trades AND e2=Trades);
 ```
 
+Each event fills at most one side:
+
+- `OR` gives the event to the first side whose filter it passes, `e1` before `e2`. Each event gives at most one match.
+- `AND` gives the event to a side whose filter it passes. If it passes both, it goes to the side with fewer waiting events, or to `e1` on a tie. Trades 1, 2, 3, 4 pair as `[1, 2]` and `[3, 4]`.
+
+With filters, events go to the side they fit. `e1=S[v > 10] AND e2=S[v < 0]` pairs each event above 10 with the next event below 0.
+
 ### Current Limitations
 
 Logical groups within sequences are not yet supported:
@@ -322,6 +329,10 @@ Filters are specified in square brackets after the stream reference:
 FROM PATTERN (e1=Trades[price > 100] -> e2=Trades[price > e1.price])
 ```
 
+A filter is checked on each event as it arrives. An event that fails it is skipped by that element, and the element keeps waiting for the next event, in both PATTERN and SEQUENCE mode. A filter must return `BOOL`. A `NULL` result counts as false.
+
+A column without an alias, such as `price` above, refers to the element's own event. On a count step, the filter checks each event that would join the step, so `e1=A{2}[v > 10]` needs two `A` events above 10. The count comes before the filter.
+
 ### Cross-Stream References
 
 Filters can reference attributes from earlier pattern elements:
@@ -334,6 +345,8 @@ FROM PATTERN (
 )
 SELECT e1.price AS buy_price, e2.price AS sell_price
 ```
+
+A filter can only use elements that come before it. `e1=A[v > e2.v] -> e2=B` is rejected. The two sides of an `AND` or `OR` can arrive in any order, so each side's filter can only use its own event.
 
 ### WHERE on Patterns
 
