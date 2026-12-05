@@ -19,6 +19,7 @@ use super::expression_parser::{parse_expression, ExpressionParserContext};
 use crate::core::config::eventflux_app_context::EventFluxAppContext;
 use crate::core::config::eventflux_query_context::EventFluxQueryContext;
 use crate::core::event::stream::meta_stream_event::MetaStreamEvent;
+use crate::core::executor::expression_executor::ExpressionExecutor;
 use crate::core::query::input::stream::join::{JoinProcessor, JoinSide, TableJoinProcessor};
 use crate::core::query::output::insert_into_stream_processor::InsertIntoStreamProcessor;
 use crate::core::query::processor::stream::filter::FilterProcessor;
@@ -183,6 +184,99 @@ fn build_filter_processor(
         Arc::clone(&ctx.eventflux_app_context),
         Arc::clone(&ctx.eventflux_query_context),
     )?)))
+}
+
+/// One pattern element that an element filter can read.
+struct PatternFilterSource<'a> {
+    alias: Option<&'a str>,
+    stream_id: &'a str,
+    definition: Arc<ApiStreamDefinition>,
+    /// Position of the element in the pattern's StateEvent
+    position: i32,
+}
+
+/// Builds the executor for a pattern element filter, such as `v > 10` in `e1=A[v > 10]`.
+///
+/// `sources` lists the elements the filter may read, in pattern order. The filtered
+/// element itself must be last. Callers pass only the elements before it, so a filter
+/// that names a later element fails here instead of reading an empty slot.
+///
+/// Column references that name no source, or name the element itself, are pointed at
+/// the incoming event. For a count step like `A[v > 10]{2,3}` that is the newest event
+/// in the step's chain, not the first one.
+///
+/// The executor uses each stream's own attribute indexes, not the offset ones of the
+/// flattened output row. It works on the pattern's StateEvent and also on a plain
+/// StreamEvent of the element's stream.
+///
+/// # Errors
+///
+/// Returns an error when the filter does not parse against these sources, or when it
+/// does not return BOOL.
+fn build_pattern_element_filter(
+    filter: &ApiExpression,
+    sources: &[PatternFilterSource<'_>],
+    eventflux_app_context: &Arc<EventFluxAppContext>,
+    eventflux_query_context: &Arc<EventFluxQueryContext>,
+    query_name: &str,
+) -> Result<Arc<dyn ExpressionExecutor>, String> {
+    use crate::core::util::eventflux_constants::CURRENT;
+    use crate::query_api::definition::attribute::Type as ApiAttributeType;
+
+    let own = sources
+        .last()
+        .ok_or_else(|| format!("Query '{query_name}': pattern filter has no element"))?;
+    let own_key = own.alias.unwrap_or(own.stream_id).to_string();
+
+    let mut filter = filter.clone();
+    filter.for_each_variable_mut(&mut |v| {
+        let names_self = match v.stream_id.as_deref() {
+            None => true,
+            Some(id) => id == own.stream_id || Some(id) == own.alias,
+        };
+        if names_self && v.stream_index.is_none() {
+            v.stream_id = Some(own_key.clone());
+            v.stream_index = Some(CURRENT);
+        }
+    });
+
+    // The element itself is inserted last, so it wins over an earlier element that
+    // reads the same stream.
+    let mut stream_meta_map = HashMap::new();
+    let mut stream_positions = HashMap::new();
+    for source in sources {
+        let meta = Arc::new(MetaStreamEvent::new_for_single_input(Arc::clone(
+            &source.definition,
+        )));
+        for key in std::iter::once(source.stream_id).chain(source.alias) {
+            stream_meta_map.insert(key.to_string(), Arc::clone(&meta));
+            stream_positions.insert(key.to_string(), source.position);
+        }
+    }
+
+    let ctx = ExpressionParserContext {
+        eventflux_app_context: Arc::clone(eventflux_app_context),
+        eventflux_query_context: Arc::clone(eventflux_query_context),
+        stream_meta_map,
+        table_meta_map: HashMap::new(),
+        window_meta_map: HashMap::new(),
+        aggregation_meta_map: HashMap::new(),
+        state_meta_map: HashMap::new(),
+        stream_positions,
+        default_source: own_key.clone(),
+        query_name,
+        is_mutation_context: false,
+    };
+
+    let executor = parse_expression(&filter, &ctx)
+        .map_err(|e| format!("Query '{query_name}': filter on pattern element '{own_key}': {e}"))?;
+    let return_type = executor.get_return_type();
+    if return_type != ApiAttributeType::BOOL {
+        return Err(format!(
+            "Query '{query_name}': filter on pattern element '{own_key}' must return BOOL, found {return_type:?}"
+        ));
+    }
+    Ok(Arc::from(executor))
 }
 
 /// Builds a QueryRuntime from a parsed query.
@@ -832,6 +926,44 @@ impl QueryParser {
                     alias: Option<String>,
                     min_count: i32,
                     max_count: i32,
+                    /// The element's filters, joined with AND. None when it has none.
+                    filter: Option<ApiExpression>,
+                    /// True when the element has a window or stream function handler,
+                    /// which patterns do not support
+                    has_unsupported_handler: bool,
+                }
+
+                /// Builds the element info for one pattern input stream
+                fn element_info_from_stream(
+                    single: &crate::query_api::execution::query::input::stream::single_input_stream::SingleInputStream,
+                    min_count: i32,
+                    max_count: i32,
+                ) -> PatternElementInfo {
+                    use crate::query_api::execution::query::input::handler::StreamHandler;
+
+                    let mut filter: Option<ApiExpression> = None;
+                    let mut has_unsupported_handler = false;
+                    for handler in single.get_stream_handlers() {
+                        match handler {
+                            StreamHandler::Filter(f) => {
+                                let next = f.filter_expression.clone();
+                                filter = Some(match filter.take() {
+                                    Some(prev) => ApiExpression::and(prev, next),
+                                    None => next,
+                                });
+                            }
+                            _ => has_unsupported_handler = true,
+                        }
+                    }
+
+                    PatternElementInfo {
+                        stream_id: single.get_stream_id_str().to_string(),
+                        alias: single.get_stream_reference_id_str().map(|s| s.to_string()),
+                        min_count,
+                        max_count,
+                        filter,
+                        has_unsupported_handler,
+                    }
                 }
 
                 /// Reads the element info from a Stream, Count, or Every around one of
@@ -839,38 +971,14 @@ impl QueryParser {
                 fn extract_element_info(se: &StateElement) -> Option<PatternElementInfo> {
                     match se {
                         StateElement::Stream(s) => {
-                            let alias = s
-                                .get_single_input_stream()
-                                .get_stream_reference_id_str()
-                                .map(|s| s.to_string());
-                            Some(PatternElementInfo {
-                                stream_id: s
-                                    .get_single_input_stream()
-                                    .get_stream_id_str()
-                                    .to_string(),
-                                alias,
-                                min_count: 1,
-                                max_count: 1,
-                            })
+                            Some(element_info_from_stream(s.get_single_input_stream(), 1, 1))
                         }
                         StateElement::Every(ev) => extract_element_info(&ev.state_element),
-                        StateElement::Count(c) => {
-                            let alias = c
-                                .stream_state_element
-                                .get_single_input_stream()
-                                .get_stream_reference_id_str()
-                                .map(|s| s.to_string());
-                            Some(PatternElementInfo {
-                                stream_id: c
-                                    .stream_state_element
-                                    .get_single_input_stream()
-                                    .get_stream_id_str()
-                                    .to_string(),
-                                alias,
-                                min_count: c.min_count,
-                                max_count: c.max_count,
-                            })
-                        }
+                        StateElement::Count(c) => Some(element_info_from_stream(
+                            c.stream_state_element.get_single_input_stream(),
+                            c.min_count,
+                            c.max_count,
+                        )),
                         _ => None,
                     }
                 }
@@ -954,6 +1062,8 @@ impl QueryParser {
                 let mut stream_positions_map: HashMap<String, i32> = HashMap::new();
                 let mut total_attr_count = 0;
                 let mut offset = 0;
+                let mut element_defs: Vec<Arc<ApiStreamDefinition>> =
+                    Vec::with_capacity(all_elements.len());
 
                 for (idx, elem) in all_elements.iter().enumerate() {
                     let junction = stream_junction_map
@@ -979,6 +1089,43 @@ impl QueryParser {
 
                     offset += attr_len;
                     total_attr_count += attr_len;
+                    element_defs.push(stream_def);
+                }
+
+                // Element filters, one per element in all_elements order. A sequence
+                // filter may read earlier elements. The two sides of a logical pattern
+                // fill in any order, so each side's filter reads only its own event.
+                let is_logical = matches!(pattern_type, PatternType::Logical { .. });
+                let mut element_filters: Vec<Option<Arc<dyn ExpressionExecutor>>> =
+                    Vec::with_capacity(all_elements.len());
+                for (idx, elem) in all_elements.iter().enumerate() {
+                    if elem.has_unsupported_handler {
+                        return Err(format!(
+                            "Query '{query_name}': pattern element '{}' has a window or stream \
+                             function, which patterns do not support. Only filters are allowed.",
+                            elem.alias.as_deref().unwrap_or(&elem.stream_id)
+                        ));
+                    }
+                    let Some(filter) = elem.filter.as_ref() else {
+                        element_filters.push(None);
+                        continue;
+                    };
+                    let first_source = if is_logical { idx } else { 0 };
+                    let sources: Vec<PatternFilterSource<'_>> = (first_source..=idx)
+                        .map(|i| PatternFilterSource {
+                            alias: all_elements[i].alias.as_deref(),
+                            stream_id: &all_elements[i].stream_id,
+                            definition: Arc::clone(&element_defs[i]),
+                            position: i as i32,
+                        })
+                        .collect();
+                    element_filters.push(Some(build_pattern_element_filter(
+                        filter,
+                        &sources,
+                        eventflux_app_context,
+                        &eventflux_query_context,
+                        &query_name,
+                    )?));
                 }
 
                 let table_meta_map: HashMap<String, Arc<MetaStreamEvent>> = HashMap::new();
@@ -994,13 +1141,16 @@ impl QueryParser {
 
                         let mut builder = PCB::new(state_type);
 
-                        for elem in elements.iter() {
-                            builder.add_step(PatternStepConfig::new(
-                                elem.alias.clone().unwrap_or_else(|| elem.stream_id.clone()),
-                                elem.stream_id.clone(),
-                                elem.min_count as usize,
-                                elem.max_count as usize,
-                            ));
+                        for (elem, filter) in elements.iter().zip(&element_filters) {
+                            builder.add_step(
+                                PatternStepConfig::new(
+                                    elem.alias.clone().unwrap_or_else(|| elem.stream_id.clone()),
+                                    elem.stream_id.clone(),
+                                    elem.min_count as usize,
+                                    elem.max_count as usize,
+                                )
+                                .with_condition(filter.clone()),
+                            );
                         }
 
                         // WITHIN, if given as a time, LONG or INT constant. Other constant
@@ -1031,13 +1181,7 @@ impl QueryParser {
                         chain.init();
 
                         // Stream definitions, one per element, for the event cloners
-                        let mut stream_defs = Vec::new();
-                        for elem in elements.iter() {
-                            let junction = stream_junction_map.get(&elem.stream_id).unwrap();
-                            let stream_def = junction.lock().unwrap().get_stream_definition();
-                            stream_defs.push(stream_def);
-                        }
-                        chain.setup_cloners(stream_defs);
+                        chain.setup_cloners(element_defs.clone());
 
                         let terminal = Arc::new(Mutex::new(TerminalPostStateProcessor::new(
                             elements.len() - 1,
@@ -1097,7 +1241,6 @@ impl QueryParser {
 
                         // Logical patterns use a simple processor with a shared buffer
                         use crate::core::event::stream::stream_event::StreamEvent;
-                        use crate::core::event::stream::stream_event_cloner::StreamEventCloner;
                         use crate::core::event::stream::stream_event_factory::StreamEventFactory;
                         use crate::core::event::value::AttributeValue;
 
@@ -1119,18 +1262,76 @@ impl QueryParser {
                         // oldest buffered event of each side, first in first out. OR emits
                         // every event at once with NULLs for the other side. The output joins
                         // the first side's attributes, then the second side's, and takes the
-                        // second side's timestamp when it has one.
+                        // second side's timestamp when it has one. Each side's element
+                        // filter runs before an event is buffered.
                         struct SharedLogicalState {
                             is_and: bool,
                             first_buffer: Vec<StreamEvent>,
                             second_buffer: Vec<StreamEvent>,
                             first_len: usize,
                             second_len: usize,
+                            first_filter: Option<Arc<dyn ExpressionExecutor>>,
+                            second_filter: Option<Arc<dyn ExpressionExecutor>>,
                             factory: StreamEventFactory,
                             next_processor: Option<Arc<Mutex<dyn Processor>>>,
                         }
 
                         impl SharedLogicalState {
+                            /// True when the event passes that side's filter, or the side
+                            /// has none. NULL counts as false.
+                            fn passes(&self, is_first: bool, event: &StreamEvent) -> bool {
+                                let filter = if is_first {
+                                    &self.first_filter
+                                } else {
+                                    &self.second_filter
+                                };
+                                filter.as_ref().is_none_or(|f| {
+                                    matches!(
+                                        f.execute(Some(event as &dyn ComplexEvent)),
+                                        Some(AttributeValue::Bool(true))
+                                    )
+                                })
+                            }
+
+                            /// Buffers the event on one side when it passes that side's
+                            /// filter, then emits any match it completes
+                            fn accept(&mut self, is_first: bool, event: &StreamEvent) {
+                                if !self.passes(is_first, event) {
+                                    return;
+                                }
+                                if is_first {
+                                    self.first_buffer.push(event.clone());
+                                } else {
+                                    self.second_buffer.push(event.clone());
+                                }
+                                self.try_produce();
+                            }
+
+                            /// Routes an event when both sides read the same stream. Each
+                            /// event fills at most one side. OR takes the first side whose
+                            /// filter passes. AND takes the side with fewer buffered events
+                            /// among those whose filter passes, the first side on a tie, so
+                            /// 1, 2, 3, 4 pairs as [1, 2], [3, 4].
+                            fn accept_same_stream(&mut self, event: &StreamEvent) {
+                                let first_ok = self.passes(true, event);
+                                let second_ok = self.passes(false, event);
+                                let to_first = match (first_ok, second_ok) {
+                                    (false, false) => return,
+                                    (true, false) => true,
+                                    (false, true) => false,
+                                    (true, true) => {
+                                        !self.is_and
+                                            || self.first_buffer.len() <= self.second_buffer.len()
+                                    }
+                                };
+                                if to_first {
+                                    self.first_buffer.push(event.clone());
+                                } else {
+                                    self.second_buffer.push(event.clone());
+                                }
+                                self.try_produce();
+                            }
+
                             fn try_produce(&mut self) {
                                 if self.is_and {
                                     while !self.first_buffer.is_empty()
@@ -1188,17 +1389,26 @@ impl QueryParser {
                             second_buffer: Vec::new(),
                             first_len,
                             second_len,
+                            first_filter: element_filters[0].clone(),
+                            second_filter: element_filters[1].clone(),
                             factory: StreamEventFactory::new(first_len + second_len, 0, 0),
                             next_processor: None,
                         }));
 
-                        // One processor per side. It buffers incoming StreamEvents in the
-                        // shared state and tries to produce output.
+                        /// Which side a LogicalSideProcessor feeds
+                        #[derive(Debug, Clone, Copy)]
+                        enum LogicalSide {
+                            First,
+                            Second,
+                            /// Both sides read this stream. Each event is routed to one.
+                            SameStream,
+                        }
+
+                        // Subscribes to a stream and hands its StreamEvents to the shared
+                        // state, which filters, buffers and produces output.
                         struct LogicalSideProcessor {
                             shared: Arc<Mutex<SharedLogicalState>>,
-                            is_first: bool,
-                            #[allow(dead_code)]
-                            cloner: Option<StreamEventCloner>,
+                            side: LogicalSide,
                             app_ctx: Arc<
                                 crate::core::config::eventflux_app_context::EventFluxAppContext,
                             >,
@@ -1210,7 +1420,7 @@ impl QueryParser {
                         impl std::fmt::Debug for LogicalSideProcessor {
                             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                                 f.debug_struct("LogicalSideProcessor")
-                                    .field("is_first", &self.is_first)
+                                    .field("side", &self.side)
                                     .finish()
                             }
                         }
@@ -1220,13 +1430,13 @@ impl QueryParser {
                                 if let Some(ce) = chunk {
                                     if let Some(se) = ce.as_any().downcast_ref::<StreamEvent>() {
                                         if let Ok(mut state) = self.shared.lock() {
-                                            let cloned = se.clone();
-                                            if self.is_first {
-                                                state.first_buffer.push(cloned);
-                                            } else {
-                                                state.second_buffer.push(cloned);
+                                            match self.side {
+                                                LogicalSide::First => state.accept(true, se),
+                                                LogicalSide::Second => state.accept(false, se),
+                                                LogicalSide::SameStream => {
+                                                    state.accept_same_stream(se)
+                                                }
                                             }
-                                            state.try_produce();
                                         }
                                     }
                                 }
@@ -1254,8 +1464,7 @@ impl QueryParser {
                             ) -> Box<dyn Processor> {
                                 Box::new(LogicalSideProcessor {
                                     shared: Arc::clone(&self.shared),
-                                    is_first: self.is_first,
-                                    cloner: None,
+                                    side: self.side,
                                     app_ctx: Arc::clone(&self.app_ctx),
                                     query_ctx: Arc::clone(&self.query_ctx),
                                 })
@@ -1288,106 +1497,30 @@ impl QueryParser {
                             }
                         }
 
-                        let first_side: Arc<Mutex<dyn Processor>> =
+                        let new_side = |side: LogicalSide| -> Arc<Mutex<dyn Processor>> {
                             Arc::new(Mutex::new(LogicalSideProcessor {
                                 shared: Arc::clone(&shared_state),
-                                is_first: true,
-                                cloner: None,
+                                side,
                                 app_ctx: Arc::clone(eventflux_app_context),
                                 query_ctx: Arc::clone(&eventflux_query_context),
-                            }));
+                            }))
+                        };
 
-                        let second_side: Arc<Mutex<dyn Processor>> =
-                            Arc::new(Mutex::new(LogicalSideProcessor {
-                                shared: Arc::clone(&shared_state),
-                                is_first: false,
-                                cloner: None,
-                                app_ctx: Arc::clone(eventflux_app_context),
-                                query_ctx: Arc::clone(&eventflux_query_context),
-                            }));
-
-                        if left.stream_id == right.stream_id {
-                            // Both sides read the same stream. The very first event goes to
-                            // the first side only. Every later event goes to the second side,
-                            // then a copy to the first side.
-                            use std::sync::atomic::{AtomicBool, Ordering};
-                            struct SameStreamLogicalAdapter {
-                                first: Arc<Mutex<dyn Processor>>,
-                                second: Arc<Mutex<dyn Processor>>,
-                                has_first: AtomicBool,
-                            }
-                            impl std::fmt::Debug for SameStreamLogicalAdapter {
-                                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                                    f.debug_struct("SameStreamLogicalAdapter").finish()
-                                }
-                            }
-                            impl Processor for SameStreamLogicalAdapter {
-                                fn process(&self, chunk: Option<Box<dyn ComplexEvent>>) {
-                                    use crate::core::event::complex_event::clone_box_complex_event;
-                                    if !self.has_first.swap(true, Ordering::SeqCst) {
-                                        self.first.lock().unwrap().process(chunk);
-                                    } else {
-                                        let c1 = chunk
-                                            .as_ref()
-                                            .map(|e| clone_box_complex_event(e.as_ref()));
-                                        self.second.lock().unwrap().process(chunk);
-                                        self.first.lock().unwrap().process(c1);
-                                    }
-                                }
-                                fn next_processor(&self) -> Option<Arc<Mutex<dyn Processor>>> {
-                                    self.first.lock().unwrap().next_processor()
-                                }
-                                fn set_next_processor(
-                                    &mut self,
-                                    next: Option<Arc<Mutex<dyn Processor>>>,
-                                ) {
-                                    self.first.lock().unwrap().set_next_processor(next);
-                                }
-                                fn clone_processor(
-                                    &self,
-                                    _: &Arc<crate::core::config::eventflux_query_context::EventFluxQueryContext>,
-                                ) -> Box<dyn Processor> {
-                                    Box::new(SameStreamLogicalAdapter {
-                                        first: Arc::clone(&self.first),
-                                        second: Arc::clone(&self.second),
-                                        has_first: AtomicBool::new(false),
-                                    })
-                                }
-                                fn get_eventflux_app_context(
-                                    &self,
-                                ) -> Arc<
-                                    crate::core::config::eventflux_app_context::EventFluxAppContext,
-                                > {
-                                    self.first.lock().unwrap().get_eventflux_app_context()
-                                }
-                                fn get_eventflux_query_context(&self) -> Arc<crate::core::config::eventflux_query_context::EventFluxQueryContext>{
-                                    self.first.lock().unwrap().get_eventflux_query_context()
-                                }
-                                fn get_processing_mode(
-                                    &self,
-                                ) -> crate::core::query::processor::ProcessingMode
-                                {
-                                    crate::core::query::processor::ProcessingMode::DEFAULT
-                                }
-                                fn is_stateful(&self) -> bool {
-                                    true
-                                }
-                            }
-                            let adapter = Arc::new(Mutex::new(SameStreamLogicalAdapter {
-                                first: first_side.clone(),
-                                second: second_side.clone(),
-                                has_first: AtomicBool::new(false),
-                            }));
-                            first_junction.lock().unwrap().subscribe(adapter);
+                        // The output chain hangs off the shared state, so linking any one
+                        // subscriber links them all
+                        let head = if left.stream_id == right.stream_id {
+                            let same = new_side(LogicalSide::SameStream);
+                            first_junction.lock().unwrap().subscribe(same.clone());
+                            same
                         } else {
+                            let first_side = new_side(LogicalSide::First);
+                            let second_side = new_side(LogicalSide::Second);
                             first_junction.lock().unwrap().subscribe(first_side.clone());
-                            second_junction
-                                .lock()
-                                .unwrap()
-                                .subscribe(second_side.clone());
-                        }
+                            second_junction.lock().unwrap().subscribe(second_side);
+                            first_side
+                        };
 
-                        link_processor(first_side.clone());
+                        link_processor(head);
                     }
                 }
 

@@ -223,6 +223,16 @@ impl PreStateProcessor for CountPreStateProcessor {
             let cloned_stream = stream_cloner.copy_stream_event(stream_event);
             state_event.add_event(state_id, cloned_stream);
 
+            // The element filter sees the event at its position, after the events this
+            // step already holds. When it fails, take the event back out and keep the
+            // state pending as it was, so a later event can still match.
+            if !self.stream_processor.matches_condition(&state_event) {
+                state_event.remove_last_event(state_id);
+                let mut state_guard = self.stream_processor.state.lock().unwrap();
+                state_guard.get_pending_list_mut().push_back(state_event);
+                continue;
+            }
+
             let count = self.count_events_in_chain(&state_event);
 
             if count >= self.min_count && count <= self.max_count {
@@ -263,6 +273,8 @@ impl PreStateProcessor for CountPreStateProcessor {
         // 2. any_existing_had_events is true, so earlier windows already held events
         //    here. If they were empty, this is the first event and nothing overlaps yet.
         //
+        // 3. the event passes the element filter
+        //
         // The new window holds only this event (count 1) and then grows on its own.
         if is_every_start && any_existing_had_events {
             // StateEvent grows as events are added, so size 1 is enough
@@ -270,17 +282,19 @@ impl PreStateProcessor for CountPreStateProcessor {
             let cloned_for_new_window = stream_cloner.copy_stream_event(stream_event);
             new_window.add_event(state_id, cloned_for_new_window);
 
-            // Emits right away only when min_count is 0 or 1
-            let new_window_count = 1;
-            if new_window_count >= self.min_count && new_window_count <= self.max_count {
-                if let Ok(mut post_guard) = post_processor.lock() {
-                    post_guard.process(Some(Box::new(new_window.clone())));
+            if self.stream_processor.matches_condition(&new_window) {
+                // Emits right away only when min_count is 0 or 1
+                let new_window_count = 1;
+                if new_window_count >= self.min_count && new_window_count <= self.max_count {
+                    if let Ok(mut post_guard) = post_processor.lock() {
+                        post_guard.process(Some(Box::new(new_window.clone())));
+                    }
                 }
-            }
 
-            if new_window_count < self.max_count {
-                let mut state_guard = self.stream_processor.state.lock().unwrap();
-                state_guard.get_pending_list_mut().push_back(new_window);
+                if new_window_count < self.max_count {
+                    let mut state_guard = self.stream_processor.state.lock().unwrap();
+                    state_guard.get_pending_list_mut().push_back(new_window);
+                }
             }
         }
 
@@ -2089,5 +2103,39 @@ mod tests {
             14,
             "EVERY A{{2,5}} with 6 events should produce 14 sliding window outputs"
         );
+    }
+
+    /// A failing element filter leaves the chain and the EVERY windows untouched.
+    /// EVERY A[ts % 200 == 0]{2}: 100 and 300 fail, so the only match is [200, 400].
+    #[test]
+    fn test_condition_skips_failing_events() {
+        use crate::core::event::stream::stream_event::StreamEvent;
+        use crate::core::util::eventflux_constants::CURRENT;
+
+        let (mut pre_proc, _, tracker) = create_every_tracked_processors(2, 2);
+        pre_proc.stream_processor.set_condition(|state_event| {
+            state_event
+                .get_stream_event_by_position(&[0, CURRENT, 0, 0])
+                .is_some_and(|e| e.timestamp % 200 == 0)
+        });
+
+        pre_proc.add_state(StateEvent::new(1, 0));
+        pre_proc.update_state();
+
+        for ts in [100, 200, 300, 400] {
+            pre_proc.process_and_return(Some(Box::new(StreamEvent::new(ts, 0, 0, 0))));
+        }
+
+        let outputs = tracker.get_outputs();
+        assert_eq!(outputs.len(), 1, "only [200, 400] should match");
+        let first = outputs[0].get_stream_event(0).expect("event at position 0");
+        assert_eq!(first.timestamp, 200);
+        let second = first
+            .next
+            .as_ref()
+            .and_then(|n| n.as_any().downcast_ref::<StreamEvent>())
+            .expect("second event in chain");
+        assert_eq!(second.timestamp, 400);
+        assert!(second.next.is_none());
     }
 }

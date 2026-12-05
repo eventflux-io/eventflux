@@ -337,6 +337,17 @@ impl Expression {
         }
     }
 
+    /// Call `f` on every plain column reference (`Variable`) in this node and every
+    /// node below it. Indexed references such as `e1[0].v` are not visited.
+    pub fn for_each_variable_mut(&mut self, f: &mut dyn FnMut(&mut Variable)) {
+        if let Expression::Variable(v) = self {
+            f(v);
+        }
+        for child in self.children_mut() {
+            child.for_each_variable_mut(f);
+        }
+    }
+
     /// The direct child expressions of this node, left to right.
     fn children(&self) -> Vec<&Expression> {
         match self {
@@ -401,5 +412,38 @@ impl Expression {
                 .chain(std::iter::once(&mut *c.else_result))
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_each_variable_mut_visits_nested_variables() {
+        let mut expr = Expression::and(
+            Expression::compare(
+                Expression::variable("v".to_string()),
+                CompareOperator::GreaterThan,
+                Expression::value_int(10),
+            ),
+            Expression::function_no_ns(
+                "upper".to_string(),
+                vec![Expression::Variable(
+                    Variable::new("s".to_string()).of_stream("e1".to_string()),
+                )],
+            ),
+        );
+
+        let mut seen = Vec::new();
+        expr.for_each_variable_mut(&mut |v| {
+            seen.push(v.attribute_name.clone());
+            v.stream_index = Some(-1);
+        });
+        assert_eq!(seen, vec!["v".to_string(), "s".to_string()]);
+
+        let mut indexes = Vec::new();
+        expr.for_each_variable_mut(&mut |v| indexes.push(v.stream_index));
+        assert_eq!(indexes, vec![Some(-1), Some(-1)]);
     }
 }

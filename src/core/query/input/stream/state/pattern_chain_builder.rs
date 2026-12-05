@@ -30,6 +30,8 @@ use super::pre_state_processor::PreStateProcessor;
 use super::stream_pre_state_processor::StateType;
 use crate::core::config::eventflux_app_context::EventFluxAppContext;
 use crate::core::config::eventflux_query_context::EventFluxQueryContext;
+use crate::core::event::value::AttributeValue;
+use crate::core::executor::expression_executor::ExpressionExecutor;
 use std::sync::{Arc, Mutex};
 
 pub use super::logical_pre_state_processor::LogicalType;
@@ -108,6 +110,10 @@ pub struct PatternStepConfig {
     pub min_count: usize,
     /// Most events this step accepts
     pub max_count: usize,
+    /// Element filter, such as `v > 10` in `e1=A[v > 10]`. It runs on the StateEvent
+    /// with the incoming event already at this step's position, and the event is taken
+    /// only when it returns `Bool(true)`. NULL counts as false. None takes every event.
+    pub condition: Option<Arc<dyn ExpressionExecutor>>,
 }
 
 /// Marker for a max_count with no upper bound.
@@ -121,7 +127,14 @@ impl PatternStepConfig {
             stream_name,
             min_count,
             max_count,
+            condition: None,
         }
+    }
+
+    /// Set the element filter. See `condition`.
+    pub fn with_condition(mut self, condition: Option<Arc<dyn ExpressionExecutor>>) -> Self {
+        self.condition = condition;
+        self
     }
 
     /// Check the step's counts. Returns an error message naming the step on failure.
@@ -355,6 +368,18 @@ impl PatternChainBuilder {
                         if let Some(within_ms) = self.within_duration_ms {
                             pre.lock().unwrap().set_within_time(within_ms);
                         }
+                    }
+
+                    if let Some(condition) = step.condition.clone() {
+                        pre.lock()
+                            .unwrap()
+                            .stream_processor
+                            .set_condition(move |state_event| {
+                                matches!(
+                                    condition.execute(Some(state_event)),
+                                    Some(AttributeValue::Bool(true))
+                                )
+                            });
                     }
 
                     let post = Arc::new(Mutex::new(CountPostStateProcessor::new(

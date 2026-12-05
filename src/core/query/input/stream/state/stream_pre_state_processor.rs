@@ -279,7 +279,7 @@ impl StreamPreStateProcessor {
     /// True when `state_event` passes this step's condition, or when no condition is set.
     ///
     /// `state_event` holds every matched event, with the current one at `state_id`.
-    fn matches_condition(&self, state_event: &StateEvent) -> bool {
+    pub(crate) fn matches_condition(&self, state_event: &StateEvent) -> bool {
         match &self.condition_fn {
             Some(f) => f(state_event),
             None => true,
