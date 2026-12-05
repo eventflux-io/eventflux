@@ -404,11 +404,10 @@ from e1=Stream1[price > 100] -> e2=Stream2
 **EventFlux:**
 
 ```sql
-FROM PATTERN (e1=Stream1 -> e2=Stream2)
-WHERE e1.price > 100
+FROM PATTERN (e1=Stream1[price > 100] -> e2=Stream2)
 ```
 
-**Note:** EventFlux does not apply inline element filters in sequence patterns yet, so use WHERE. WHERE filters the finished match. It does not choose which event the pattern takes, so add `EVERY` to keep matching after a match fails the WHERE.
+**Note:** An element filter chooses which event the pattern takes. `WHERE` is different: it runs on the finished match and only drops it. For a count step, put the count before the filter: `e1=Stream1{2}[price > 100]`. In SEQUENCE mode, an event that fails a filter is skipped and does not break the sequence (#57).
 
 ### 6.3 Logical AND Pattern
 
@@ -778,8 +777,9 @@ Source/Sink configuration is handled through WITH clause or runtime configuratio
     - Tests: `every_pattern_*` in patterns.rs
 3. **stdDev Aggregator**: Only available for pattern collections, not window aggregation
     - Tests: `stddev_aggregator_not_supported` in aggregations.rs
-4. **Inline Pattern Filters**: `e1=Stream[filter]` syntax - use WHERE clause instead, which filters the finished match
-    - Tests: `pattern_filter_*` in patterns.rs
+4. **Inline Pattern Filters in SEQUENCE**: `e1=Stream[filter]` works, but an event that fails the filter is skipped
+   instead of breaking the sequence (#57)
+    - Tests: `sequence_filter_*` in pattern_element_filter_test.rs
 5. **PARTITION BY**: Syntax not yet fully supported
     - Tests: `partition_by_syntax_*` in tables.rs
 6. **Session Window with Partition Key**: `WINDOW('session', timeout UNIT, key)` with partition key is supported
@@ -802,7 +802,8 @@ Source/Sink configuration is handled through WITH clause or runtime configuratio
     - Tests: N/A - documented behavioral difference
 15. **Chained Logical Operators in Patterns**: `e1=A AND e2=B AND e3=C` - three-way AND/OR in patterns not supported
     - Tests: `chained_and_pattern`, `chained_or_pattern` in patterns.rs
-16. **IS NOT NULL in Pattern WHERE**: `WHERE e1.value IS NOT NULL` - behavior differs in patterns
+16. **IS NOT NULL in Pattern WHERE**: `WHERE e1.value IS NOT NULL` - behavior differs in patterns. Use the element
+    filter `e1=Stream[value IS NOT NULL]` to skip NULL events
     - Tests: `is_not_null_in_pattern_where` in patterns.rs
 17. **LIKE in Pattern WHERE**: `WHERE e1.name LIKE 'IBM%'` - LIKE operator not supported in pattern filters
     - Tests: `pattern_filter_with_like` in patterns.rs
@@ -878,8 +879,8 @@ Source/Sink configuration is handled through WITH clause or runtime configuratio
 | Complex (OR) -> followedby     | `(A OR B) -> C`             | Not supported    | `complex_or_followedby_pattern`             |
 | Chained AND/OR                 | `A AND B AND C`             | Not supported    | `chained_and_pattern`, `chained_or_pattern` |
 | LIKE in Pattern WHERE          | `WHERE e1.name LIKE 'IBM%'` | Not supported    | `pattern_filter_with_like`                  |
-| Pattern String Filter          | `WHERE e1.name = 'value'`   | Behavior differs | `pattern_filter_string_equality_*`          |
-| Pattern Numeric Filter         | `WHERE e1.price > 100`      | Behavior differs | `pattern_filter_numeric_*`                  |
+| Pattern String Filter          | `WHERE e1.name = 'value'`   | Use `e1=S[name = 'value']` | `pattern_filter_string_equality_*` |
+| Pattern Numeric Filter         | `WHERE e1.price > 100`      | Use `e1=S[price > 100]`    | `pattern_filter_numeric_*`         |
 
 ### 14.7 Table Operation Limitations
 

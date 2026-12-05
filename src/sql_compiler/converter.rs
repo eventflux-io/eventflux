@@ -1685,13 +1685,8 @@ impl SqlConverter {
 
         // The stream position is a -1 placeholder. The runtime expression parser looks up
         // the real position from the stream id.
-        let indexed_var = match event_index {
-            EventIndex::Numeric(idx) => IndexedVariable::new_with_index(attribute_name, idx)
-                .of_stream_with_index(stream_id, -1),
-            EventIndex::Last => {
-                IndexedVariable::new_with_last(attribute_name).of_stream_with_index(stream_id, -1)
-            }
-        };
+        let indexed_var =
+            IndexedVariable::new(attribute_name, event_index).of_stream_with_index(stream_id, -1);
 
         Ok(Expression::IndexedVariable(Box::new(indexed_var)))
     }
@@ -1945,10 +1940,24 @@ impl SqlConverter {
             }
 
             PatternExpression::Logical { left, op, right } => {
-                // LogicalStateElement::new panics unless both sides are stream or absent
-                // steps.
                 let left_state = Self::convert_pattern_expression(left, catalog)?;
                 let right_state = Self::convert_pattern_expression(right, catalog)?;
+
+                // LogicalStateElement::new panics unless both sides are stream or absent
+                // steps, so give an error first
+                let single_stream = |state: &StateElement| {
+                    matches!(
+                        state,
+                        StateElement::Stream(_) | StateElement::AbsentStream(_)
+                    )
+                };
+                if !single_stream(&left_state) || !single_stream(&right_state) {
+                    return Err(ConverterError::UnsupportedFeature(
+                        "Each side of AND or OR in a pattern must be a single stream, as in \
+                         e1=A AND e2=B. A count, EVERY or nested group is not supported there."
+                            .to_string(),
+                    ));
+                }
 
                 let logical_type = match op {
                     PatternLogicalOp::And => LogicalStateElementType::And,

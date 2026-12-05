@@ -109,10 +109,7 @@ async fn pattern_test2_with_filter() {
 
 /// Test that no match comes out when the first event fails the filter
 /// Reference: filter condition not met
-/// Ignored because EventFlux may still let the pattern go on when the first event
-/// fails the filter, if later events could start a new match
 #[tokio::test]
-#[ignore = "Pattern filter behavior differs - needs investigation"]
 async fn pattern_test3_filter_no_match() {
     let app = "\
         CREATE STREAM Stream1 (symbol STRING, price FLOAT, volume INT);\n\
@@ -2232,7 +2229,6 @@ async fn pattern_test_float_comparison() {
 
 /// Pattern with string equality in filter
 #[tokio::test]
-#[ignore = "Pattern string equality filter not yet working correctly"]
 async fn pattern_test_string_equality_filter() {
     let app = "\
         CREATE STREAM logStream (level STRING, message STRING);\n\
@@ -2284,7 +2280,6 @@ async fn pattern_test_nested_functions() {
 
 /// Pattern with negative number comparison
 #[tokio::test]
-#[ignore = "Pattern numeric filter not yet working correctly"]
 async fn pattern_test_negative_comparison() {
     let app = "\
         CREATE STREAM tempStream (sensor STRING, temp INT);\n\
@@ -2536,7 +2531,6 @@ async fn pattern_test_bool_field() {
 
 /// Pattern with empty string comparison
 #[tokio::test]
-#[ignore = "Pattern filter with empty string comparison not yet working"]
 async fn pattern_test_empty_string_filter() {
     let app = "\
         CREATE STREAM messageStream (id INT, content STRING);\n\
@@ -2567,7 +2561,6 @@ async fn pattern_test_empty_string_filter() {
 
 /// Pattern with zero value comparison
 #[tokio::test]
-#[ignore = "Pattern filter with zero comparison not yet working"]
 async fn pattern_test_zero_comparison() {
     let app = "\
         CREATE STREAM valueStream (id INT, amount INT);\n\
@@ -2596,7 +2589,6 @@ async fn pattern_test_zero_comparison() {
 
 /// Pattern with negative value in filter
 #[tokio::test]
-#[ignore = "Pattern filter with negative comparison not yet working"]
 async fn pattern_test_negative_filter() {
     let app = "\
         CREATE STREAM balanceStream (account STRING, balance INT);\n\
@@ -2627,7 +2619,6 @@ async fn pattern_test_negative_filter() {
 
 /// Pattern with concat in filter comparison
 #[tokio::test]
-#[ignore = "Pattern filter with function call not yet working"]
 async fn pattern_test_concat_filter() {
     let app = "\
         CREATE STREAM userStream (prefix STRING, suffix STRING);\n\
@@ -2681,7 +2672,6 @@ async fn pattern_test_combined_arithmetic() {
 
 /// Pattern with string filter and numeric select
 #[tokio::test]
-#[ignore = "Pattern filter with string equality not yet working"]
 async fn pattern_test_string_filter_numeric_select() {
     let app = "\
         CREATE STREAM orderStream (category STRING, quantity INT, price INT);\n\
@@ -2741,7 +2731,6 @@ async fn pattern_test_double_division() {
 
 /// Pattern with upper function in filter
 #[tokio::test]
-#[ignore = "Pattern filter with upper function not yet working"]
 async fn pattern_test_upper_filter() {
     let app = "\
         CREATE STREAM requestStream (id INT, method STRING);\n\

@@ -30,6 +30,7 @@ use super::pre_state_processor::PreStateProcessor;
 use super::stream_pre_state_processor::StateType;
 use crate::core::config::eventflux_app_context::EventFluxAppContext;
 use crate::core::config::eventflux_query_context::EventFluxQueryContext;
+use crate::core::executor::expression_executor::ExpressionExecutor;
 use std::sync::{Arc, Mutex};
 
 pub use super::logical_pre_state_processor::LogicalType;
@@ -64,9 +65,20 @@ impl LogicalGroupConfig {
     }
 
     /// Validate both sides. Returns the first side's error message.
+    ///
+    /// A side with a filter is an error, because LogicalPreStateProcessor does not run
+    /// element filters yet.
     pub fn validate(&self) -> Result<(), String> {
         self.left.validate()?;
         self.right.validate()?;
+        for side in [&self.left, &self.right] {
+            if side.condition.is_some() {
+                return Err(format!(
+                    "Logical group side '{}' has a filter, which logical groups do not support yet",
+                    side.alias
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -108,6 +120,21 @@ pub struct PatternStepConfig {
     pub min_count: usize,
     /// Most events this step accepts
     pub max_count: usize,
+    /// Element filter, such as `v > 10` in `e1=A[v > 10]`. None takes every event.
+    pub condition: Option<StepCondition>,
+}
+
+/// Element filter of a pattern step, such as `v > 10` in `e1=A[v > 10]`. The step
+/// takes an event only when the filter returns `Bool(true)`. NULL counts as false.
+#[derive(Debug, Clone)]
+pub enum StepCondition {
+    /// Reads only the incoming event's own columns. It runs once on the incoming
+    /// StreamEvent, before any pending state is touched.
+    Event(Arc<dyn ExpressionExecutor>),
+    /// Reads an earlier element or an indexed event, as in `v > e1.v` or `e2[last].v`.
+    /// It runs on each pending StateEvent, with the incoming event already added at
+    /// this step's position.
+    State(Arc<dyn ExpressionExecutor>),
 }
 
 /// Marker for a max_count with no upper bound.
@@ -121,7 +148,14 @@ impl PatternStepConfig {
             stream_name,
             min_count,
             max_count,
+            condition: None,
         }
+    }
+
+    /// Set the element filter. See `condition`.
+    pub fn with_condition(mut self, condition: Option<StepCondition>) -> Self {
+        self.condition = condition;
+        self
     }
 
     /// Check the step's counts. Returns an error message naming the step on failure.
@@ -355,6 +389,10 @@ impl PatternChainBuilder {
                         if let Some(within_ms) = self.within_duration_ms {
                             pre.lock().unwrap().set_within_time(within_ms);
                         }
+                    }
+
+                    if let Some(condition) = step.condition.clone() {
+                        pre.lock().unwrap().set_condition(condition);
                     }
 
                     let post = Arc::new(Mutex::new(CountPostStateProcessor::new(
@@ -894,6 +932,25 @@ mod tests {
     }
 
     // ===== LogicalGroupConfig Tests =====
+
+    #[test]
+    fn test_logical_group_rejects_side_condition() {
+        use crate::core::event::value::AttributeValue;
+        use crate::core::executor::constant_expression_executor::ConstantExpressionExecutor;
+        use crate::query_api::definition::attribute::Type as ApiAttributeType;
+
+        let filter = Arc::new(ConstantExpressionExecutor::new(
+            AttributeValue::Bool(true),
+            ApiAttributeType::BOOL,
+        ));
+        let left = PatternStepConfig::new("e1".to_string(), "A".to_string(), 1, 1)
+            .with_condition(Some(StepCondition::Event(filter)));
+        let right = PatternStepConfig::new("e2".to_string(), "B".to_string(), 1, 1);
+        let err = LogicalGroupConfig::and(left, right)
+            .validate()
+            .expect_err("a side filter should be rejected");
+        assert!(err.contains("e1"), "unexpected error: {err}");
+    }
 
     #[test]
     fn test_logical_group_config_creation() {

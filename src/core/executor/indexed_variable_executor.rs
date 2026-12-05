@@ -151,22 +151,10 @@ impl ExpressionExecutor for IndexedVariableExecutor {
 
         let event_chain = state_event.get_event_chain(self.state_position);
 
-        if event_chain.is_empty() {
-            // No events at this position yet, for example the count quantifier minimum
-            // has not been reached
-            return None;
-        }
-
-        let resolved_index = match &self.index {
-            EventIndex::Numeric(idx) => *idx,
-            EventIndex::Last => {
-                // "last" is the last event in the chain as it is now
-                event_chain.len().saturating_sub(1)
-            }
-        };
-
-        // None if the index is out of bounds, for example e[100] with only 3 events
-        let stream_event = event_chain.get(resolved_index)?;
+        // None when the index is out of bounds, for example e[100] with only 3 events,
+        // or when the position holds no events yet
+        let resolved_index = self.index.resolve(event_chain.len())?;
+        let stream_event = event_chain[resolved_index];
 
         // Read the attribute the same way VariableExpressionExecutor does
         let attr_idx = self.attribute_position[1] as usize;
