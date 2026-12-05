@@ -47,7 +47,7 @@ sqlparser = { path = "vendor/datafusion-sqlparser-rs" }
 ```
 
 The fork lives at [`eventflux-io/datafusion-sqlparser-rs`](https://github.com/eventflux-io/datafusion-sqlparser-rs)
-and is pinned to the `eventflux-extensions` branch, which carries EventFlux's streaming SQL extensions (native
+and is pinned to the `eventflux` branch, which carries EventFlux's streaming SQL extensions (native
 `WINDOW` clause, `EventFluxDialect`, etc.). **`cargo build` fails with a missing-manifest error if the submodule
 is not checked out**, because the `path` target is an empty directory.
 

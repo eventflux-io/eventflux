@@ -473,7 +473,7 @@ let columns = catalog.get_all_columns("StockStream")?;
 
 **Fork Details**:
 - **Base**: Apache DataFusion sqlparser-rs v0.59
-- **Branch**: `eventflux-extensions`
+- **Branch**: `eventflux`
 - **Location**: Vendored as git submodule
 
 **EventFlux Extensions**:
