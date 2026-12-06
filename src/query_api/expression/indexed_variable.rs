@@ -42,12 +42,18 @@ pub enum EventIndex {
 
     /// The `last` keyword, as in e[last]. Picks the last event at the time of reading.
     Last,
+
+    /// The event before the last one. SQL cannot write this. The runtime uses it for
+    /// `e1[last]` inside e1's own filter. There the last event is the one being
+    /// checked, so `e1[last]` means the event e1 took before it.
+    BeforeLast,
 }
 
 impl EventIndex {
     /// Turn this into a position in a list of `collection_size` events.
     ///
-    /// Returns `None` when the list is empty or a numeric index is past the end.
+    /// Returns `None` when the list is empty, a numeric index is past the end, or
+    /// `BeforeLast` is asked of a list with fewer than two events.
     pub fn resolve(&self, collection_size: usize) -> Option<usize> {
         if collection_size == 0 {
             return None;
@@ -62,6 +68,7 @@ impl EventIndex {
                 }
             }
             EventIndex::Last => Some(collection_size - 1),
+            EventIndex::BeforeLast => collection_size.checked_sub(2),
         }
     }
 }
@@ -99,6 +106,18 @@ pub struct IndexedVariable {
 }
 
 impl IndexedVariable {
+    /// Build an indexed variable that reads `attribute_name` from the event `index`
+    /// picks. The stream starts unset.
+    pub fn new(attribute_name: String, index: EventIndex) -> Self {
+        IndexedVariable {
+            eventflux_element: EventFluxElement::default(),
+            stream_id: None,
+            stream_index: None,
+            index,
+            attribute_name,
+        }
+    }
+
     /// Build an indexed variable with a numeric index. The stream starts unset.
     ///
     /// # Arguments
@@ -112,13 +131,7 @@ impl IndexedVariable {
     /// // Represents: e[0].userId
     /// ```
     pub fn new_with_index(attribute_name: String, index: usize) -> Self {
-        IndexedVariable {
-            eventflux_element: EventFluxElement::default(),
-            stream_id: None,
-            stream_index: None,
-            index: EventIndex::Numeric(index),
-            attribute_name,
-        }
+        Self::new(attribute_name, EventIndex::Numeric(index))
     }
 
     /// Build an indexed variable that reads the last event. The stream starts unset.
@@ -133,13 +146,7 @@ impl IndexedVariable {
     /// // Represents: e[last].timestamp
     /// ```
     pub fn new_with_last(attribute_name: String) -> Self {
-        IndexedVariable {
-            eventflux_element: EventFluxElement::default(),
-            stream_id: None,
-            stream_index: None,
-            index: EventIndex::Last,
-            attribute_name,
-        }
+        Self::new(attribute_name, EventIndex::Last)
     }
 
     /// Set the stream alias and its position, replacing any set before.
@@ -197,6 +204,14 @@ mod tests {
         assert_eq!(index.resolve(1), Some(0)); // Only one element
         assert_eq!(index.resolve(5), Some(4)); // Last of 5 is index 4
         assert_eq!(index.resolve(10), Some(9)); // Last of 10 is index 9
+    }
+
+    #[test]
+    fn test_event_index_resolve_before_last() {
+        let index = EventIndex::BeforeLast;
+        assert_eq!(index.resolve(1), None); // Nothing before the only event
+        assert_eq!(index.resolve(2), Some(0));
+        assert_eq!(index.resolve(5), Some(3));
     }
 
     #[test]

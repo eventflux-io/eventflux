@@ -33,6 +33,8 @@ EventFlux supports two distinct matching modes:
 | PATTERN | Ignores non-matching events, keeps pending states | Event correlation with gaps allowed |
 | SEQUENCE | Fails on non-matching events, clears pending states | Strict consecutive event matching |
 
+**Current limitation (#57):** SEQUENCE does not yet break on a non-matching event or restart after a match. Today it matches like PATTERN without `EVERY`. For `SEQUENCE (e1=A -> e2=B)`, events A1, A2, B3 give `[A1, B3]`. The strict behavior described below is the intended design.
+
 ### PATTERN Mode (Relaxed Matching)
 
 Non-matching events are ignored. The pattern waits for the next matching event.
@@ -184,6 +186,15 @@ SELECT e1.price AS p1, e2.price AS p2
 FROM PATTERN (e1=Trades AND e2=Trades);
 ```
 
+Each event fills at most one side:
+
+- `OR` gives the event to the first side whose filter it passes, `e1` before `e2`. Each event gives at most one match.
+- `AND` pairs the event with the oldest waiting event that fits the other side. If there is none, the event waits. An event that passes both filters waits without picking a side, so a later event can take either side against it. Order does not matter. With `e1=S[v > 0] AND e2=S[v > 100]`, both 200, 50 and 50, 200 give `[50, 200]`.
+
+With `EVERY (e1=Trades AND e2=Trades)`, trades 1, 2, 3, 4 pair as `[1, 2]` and `[3, 4]`. With `EVERY (e1=S[v > 10] AND e2=S[v < 0])`, events 20, 30, -1, -2 pair as `[20, -1]` and `[30, -2]`, since each side's events pair in arrival order.
+
+Without `EVERY`, a logical pattern stops after its first match, like any other pattern.
+
 ### Current Limitations
 
 Logical groups within sequences are not yet supported:
@@ -197,6 +208,8 @@ FROM PATTERN (e1=A -> (e2=B OR e3=C))
 ```
 
 Use top-level logical patterns or pure sequence patterns instead.
+
+Each side of `AND` or `OR` must be a single stream. A count or `EVERY` on one side, as in `e1=A{2} AND e2=B`, is rejected.
 
 ## EVERY Modifier
 
@@ -322,6 +335,12 @@ Filters are specified in square brackets after the stream reference:
 FROM PATTERN (e1=Trades[price > 100] -> e2=Trades[price > e1.price])
 ```
 
+A filter is checked on each event as it arrives. An event that fails it is skipped by that element, and the element keeps waiting for the next event. SEQUENCE mode skips it too for now (#57). A filter must return `BOOL`. A `NULL` result counts as false.
+
+A column without an alias, such as `price` above, refers to the element's own event. So does `eventTimestamp()`. On a count step, the filter checks each event that would join the step, so `e1=A{2}[v > 10]` needs two `A` events above 10. The count comes before the filter. Inside a count step's own filter, `e1[last]` is the event the step took before the one being checked, so `e1=A{3}[e1[last].v IS NULL OR v > e1[last].v]` needs three rising values.
+
+Aggregate functions such as `count()` or `sum()` are not allowed in a filter.
+
 ### Cross-Stream References
 
 Filters can reference attributes from earlier pattern elements:
@@ -334,6 +353,8 @@ FROM PATTERN (
 )
 SELECT e1.price AS buy_price, e2.price AS sell_price
 ```
+
+A filter can only use elements that come before it. `e1=A[v > e2.v] -> e2=B` is rejected. The two sides of an `AND` or `OR` can arrive in any order, so each side's filter can only use its own event's columns. Indexed access such as `e1[0].v` is not allowed there.
 
 ### WHERE on Patterns
 

@@ -19,8 +19,8 @@ EventFlux is a lightweight Complex Event Processing (CEP) engine written in Rust
 
 ## Current Status
 
-**Test suite**: 3,376 tests passing, 178 ignored, 0 failures (`--features connectors-all`;
-the minimal no-connector build passes 3,161)
+**Test suite**: 3,474 tests passing, 169 ignored, 0 failures (`--features connectors-all`;
+the minimal no-connector build passes 3,259)
 **Architecture**: SQL-first CEP engine with vendored sqlparser-rs fork
 **License**: Apache-2.0
 
@@ -66,6 +66,7 @@ Full pattern/sequence runtime with SQL parser integration.
 | Pattern vs Sequence modes                                                                   | Done   |
 | IndexedVariableExecutor (`e[0]`, `e[last]`, `e[n]`)                                         | Done   |
 | Cross-stream references (condition receives StateEvent)                                     | Done   |
+| Element filters (`e1=A[v > 10]`) in PATTERN, SEQUENCE and AND/OR, type checked              | Done   |
 | EVERY multi-instance overlapping patterns                                                   | Done   |
 | CollectionAggregationFunction trait + 6 implementations (count, sum, avg, min, max, stdDev) | Done   |
 | FROM PATTERN / FROM SEQUENCE SQL parsing                                                    | Done   |
@@ -78,6 +79,7 @@ Full pattern/sequence runtime with SQL parser integration.
 - PATTERN/SEQUENCE in JOINs: not supported (explicit error)
 - Indexed access such as `e1[0].price` in SELECT returns NULL, because the selector sees the flattened match and not the StateEvent (#300)
 - Logical groups built into a `PatternChainBuilder` chain never match. Top level AND/OR in SQL works, since it uses a separate path (#301)
+- SEQUENCE does not break on a non-matching event or restart after a match, so it matches like PATTERN without EVERY. An event that fails an element filter is skipped (#57)
 - Event-count WITHIN: blocked (use time-based)
 - A+, A* syntax: rejected by design (unbounded)
 - Absent patterns (NOT ... FOR): not implemented (requires scheduler integration)
@@ -314,11 +316,11 @@ registration over `inventory`/`linkme` crates for WASM compatibility.
 
 ---
 
-## Ignored Tests Breakdown (178 total, including 46 doc tests)
+## Ignored Tests Breakdown (169 total, including 46 doc tests)
 
 | Category                            | Count | Notes                                                                  |
 |-------------------------------------|-------|------------------------------------------------------------------------|
-| Compatibility: patterns             | 23    | NOT patterns, count syntax, chained logical, filter issues             |
+| Compatibility: patterns             | 14    | NOT patterns, count syntax, chained logical, WITHIN, WHERE semantics   |
 | Compatibility: tables               | 15    | PARTITION BY, triggers with tables, complex JOINs                      |
 | Compatibility: partitions           | 12    | Per-partition aggregation isolation, multiple keys                     |
 | Compatibility: windows              | 9     | Timing-sensitive, cron syntax, sort criteria, batch semantics          |
@@ -381,14 +383,13 @@ priority.
 
 ### Priority 4: Pattern Processing Gaps
 
-Based on 24 ignored compatibility pattern tests:
+Based on 14 ignored compatibility pattern tests:
 
 | Gap                                                              | Impact                      |
 |------------------------------------------------------------------|-----------------------------|
 | NOT pattern syntax (`NOT A FOR duration`)                        | Absent event detection      |
 | Count pattern SQL syntax (`A{3}`, `A{2,5}` from SQL)             | Pattern quantifiers via SQL |
 | Chained logical operators (`A AND B AND C`)                      | Complex boolean patterns    |
-| Pattern filter issues (string equality, numeric, function calls) | Filter reliability          |
 | WITHIN timeout behavior                                          | Timing correctness          |
 
 ### Priority 5: Per-Partition Aggregation Isolation
@@ -455,7 +456,6 @@ These features will be considered based on user demand:
 |-----------------------------------|----------------------------------------------------------|-------------------------------------------------------------------|
 | Unified Aggregation Logic         | `feat/unified_aggregation/UNIFIED_AGGREGATION_DESIGN.md` | Proposed — window and collection aggregators duplicate core logic |
 | Collection aggregation E2E wiring | 6 ignored integration tests                              | Double output issue needs investigation                           |
-| Compatibility pattern filters     | 24 ignored tests                                         | Various filter behaviors differ from reference                    |
 | Sliding window converter          | SQL converter returns error                              | Needs window type mapping                                         |
 
 ---
