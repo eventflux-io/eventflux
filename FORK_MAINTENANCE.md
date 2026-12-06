@@ -2,7 +2,8 @@
 
 **Fork**: Apache DataFusion sqlparser-rs v0.59
 **Repository**: https://github.com/apache/datafusion-sqlparser-rs
-**Our Branch**: `eventflux-extensions`
+**Our Branch**: `eventflux`, the fork's default branch
+**Upstream Mirror**: `main`, an unchanged copy of upstream `main`. Keep it in step with GitHub's "Sync fork" and never commit to it.
 **Location**: `vendor/datafusion-sqlparser-rs`
 **Last Sync**: 2025-10-08 (initial fork)
 
@@ -95,7 +96,7 @@ pub use self::query::{
 
 2. **Create Sync Branch**
    ```bash
-   git checkout eventflux-extensions
+   git checkout eventflux
    git checkout -b sync-upstream-vX.XX
    ```
 
@@ -121,7 +122,7 @@ pub use self::query::{
 6. **Merge to Main Extension Branch**
    ```bash
    cd vendor/datafusion-sqlparser-rs
-   git checkout eventflux-extensions
+   git checkout eventflux
    git merge sync-upstream-vX.XX
    git branch -d sync-upstream-vX.XX
    ```
