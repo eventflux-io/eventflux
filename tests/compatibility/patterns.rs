@@ -882,11 +882,9 @@ async fn pattern_test_boolean_filter() {
 // PATTERN TIMEOUT TESTS
 // ============================================================================
 
-/// Pattern that must time out because of its WITHIN clause
-/// Ignored because the pattern still matches when the second event arrives late.
-/// Both events are sent with timestamp 0, so the sleep does not change event time.
+/// Pattern that must time out because of its WITHIN clause.
+/// WITHIN uses event time, so the events carry explicit timestamps.
 #[tokio::test]
-#[ignore = "WITHIN timeout behavior needs investigation"]
 async fn pattern_test_within_timeout() {
     let app = "\
         CREATE STREAM S (id INT);\n\
@@ -895,12 +893,10 @@ async fn pattern_test_within_timeout() {
         SELECT e1.id AS a, e2.id AS b\n\
         FROM PATTERN (e1=S -> e2=S) WITHIN 50 MILLISECONDS;\n";
     let runner = AppRunner::new(app, "Out").await;
-    runner.send("S", vec![AttributeValue::Int(1)]);
-    // Wait longer than the WITHIN time on the wall clock
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    runner.send("S", vec![AttributeValue::Int(2)]);
+    runner.send_with_ts("S", 1000, vec![AttributeValue::Int(1)]);
+    runner.send_with_ts("S", 1100, vec![AttributeValue::Int(2)]);
     let out = runner.shutdown();
-    // Expect no output because e2 came after the WITHIN time
+    // No output, because e2 came 100 ms after e1
     assert_eq!(out.len(), 0);
 }
 
@@ -914,13 +910,341 @@ async fn pattern_test_within_success() {
         SELECT e1.id AS a, e2.id AS b\n\
         FROM PATTERN (e1=S -> e2=S) WITHIN 500 MILLISECONDS;\n";
     let runner = AppRunner::new(app, "Out").await;
-    runner.send("S", vec![AttributeValue::Int(1)]);
-    // Wait less than the WITHIN time
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    runner.send("S", vec![AttributeValue::Int(2)]);
+    runner.send_with_ts("S", 1000, vec![AttributeValue::Int(1)]);
+    runner.send_with_ts("S", 1050, vec![AttributeValue::Int(2)]);
     let out = runner.shutdown();
-    // Matches because e2 came within the WITHIN time
-    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out,
+        vec![vec![AttributeValue::Int(1), AttributeValue::Int(2)]]
+    );
+}
+
+/// Runs one pattern query over streams A, B, C and S, each with a single INT column
+/// `id`, and returns the rows written to Out.
+///
+/// `out_columns` defines Out, such as "a INT, b INT". `select` is the SELECT list and
+/// `from` the FROM clause. Each event is (stream, timestamp in ms, id).
+async fn run_id_pattern(
+    out_columns: &str,
+    select: &str,
+    from: &str,
+    events: &[(&str, i64, i32)],
+) -> Vec<Vec<AttributeValue>> {
+    let app = format!(
+        "CREATE STREAM A (id INT);\n\
+         CREATE STREAM B (id INT);\n\
+         CREATE STREAM C (id INT);\n\
+         CREATE STREAM S (id INT);\n\
+         CREATE STREAM Out ({out_columns});\n\
+         INSERT INTO Out\n\
+         SELECT {select}\n\
+         FROM {from};\n"
+    );
+    let runner = AppRunner::new(&app, "Out").await;
+    for &(stream, ts, id) in events {
+        runner.send_with_ts(stream, ts, vec![AttributeValue::Int(id)]);
+    }
+    runner.shutdown()
+}
+
+/// [`run_id_pattern`] for a two element pattern selecting `e1.id AS a, e2.id AS b`
+async fn run_pair_pattern(from: &str, events: &[(&str, i64, i32)]) -> Vec<Vec<AttributeValue>> {
+    run_id_pattern("a INT, b INT", "e1.id AS a, e2.id AS b", from, events).await
+}
+
+/// Rows of INT values, for comparing with pattern output
+fn int_rows(rows: &[&[i32]]) -> Vec<Vec<AttributeValue>> {
+    rows.iter()
+        .map(|row| row.iter().map(|&v| AttributeValue::Int(v)).collect())
+        .collect()
+}
+
+/// A gap of exactly the WITHIN time still matches. Only a longer gap expires.
+#[tokio::test]
+async fn pattern_test_within_boundary_matches() {
+    let out = run_pair_pattern(
+        "PATTERN (e1=A -> e2=B) WITHIN 5 SECONDS",
+        &[("A", 100_000, 1), ("B", 105_000, 2)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[1, 2]]));
+}
+
+/// Two streams, B arrives 10 s after A with WITHIN 5 SECONDS
+#[tokio::test]
+async fn pattern_test_within_two_streams_late() {
+    let out = run_pair_pattern(
+        "PATTERN (e1=A -> e2=B) WITHIN 5 SECONDS",
+        &[("A", 100_000, 1), ("B", 110_000, 2)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[]));
+}
+
+/// WITHIN 0 means no limit, the same as leaving WITHIN out
+#[tokio::test]
+async fn pattern_test_within_zero_is_no_limit() {
+    let out = run_pair_pattern(
+        "PATTERN (e1=A -> e2=B) WITHIN 0 SECONDS",
+        &[("A", 0, 1), ("B", 60_000, 2)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[1, 2]]));
+}
+
+/// EVERY with WITHIN restarts after a match when both instances are on time
+#[tokio::test]
+async fn pattern_test_every_within_both_instances_match() {
+    let out = run_pair_pattern(
+        "PATTERN (EVERY (e1=A -> e2=B)) WITHIN 5 SECONDS",
+        &[("A", 0, 1), ("B", 1000, 2), ("A", 2000, 3), ("B", 3000, 4)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[1, 2], &[3, 4]]));
+}
+
+/// EVERY with WITHIN. The second instance times out.
+#[tokio::test]
+async fn pattern_test_every_within_second_instance_expires() {
+    let out = run_pair_pattern(
+        "PATTERN (EVERY (e1=A -> e2=B)) WITHIN 5 SECONDS",
+        &[
+            ("A", 0, 1),
+            ("B", 1000, 2),
+            ("A", 2000, 3),
+            ("B", 10_000, 4),
+        ],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[1, 2]]));
+}
+
+/// EVERY with WITHIN. An expired instance does not block a newer one.
+#[tokio::test]
+async fn pattern_test_every_within_newer_instance_matches() {
+    let out = run_pair_pattern(
+        "PATTERN (EVERY (e1=A -> e2=B)) WITHIN 5 SECONDS",
+        &[("A", 0, 1), ("A", 8000, 3), ("B", 9000, 4)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[3, 4]]));
+}
+
+/// A late event that arrives out of order does not drop a partial match that is still
+/// valid. A(9) is 10 s before A(1), but B(20) is 1 s after A(1).
+///
+/// B(20) at 101000 also expires the A(9) instance, which sits behind A(1) in the list.
+/// So B(30) at 92000, though only 2 s after A(9), does not match it.
+#[tokio::test]
+async fn pattern_test_within_out_of_order_event_keeps_valid_match() {
+    let out = run_pair_pattern(
+        "PATTERN (EVERY (e1=A -> e2=B[e2.id > 10])) WITHIN 5 SECONDS",
+        &[
+            ("A", 100_000, 1),
+            ("B", 100_500, 5),
+            ("A", 90_000, 9),
+            ("B", 101_000, 20),
+            ("B", 92_000, 30),
+        ],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[1, 20]]));
+}
+
+/// WITHIN is measured from the first event, not from the previous step. B is on
+/// time, but C is 6 s after A.
+#[tokio::test]
+async fn pattern_test_within_measured_from_first_event() {
+    let out = run_id_pattern(
+        "a INT, b INT, c INT",
+        "e1.id AS a, e2.id AS b, e3.id AS c",
+        "PATTERN (e1=A -> e2=B -> e3=C) WITHIN 5 SECONDS",
+        &[("A", 0, 1), ("B", 3000, 2), ("C", 6000, 3)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[]));
+}
+
+/// Three steps on the same stream. The first instance times out at e3, because 3 is
+/// 6 s after 1. The instance that starts at 3 matches.
+#[tokio::test]
+async fn pattern_test_within_same_stream_three_steps() {
+    let out = run_id_pattern(
+        "a INT, b INT, c INT",
+        "e1.id AS a, e2.id AS b, e3.id AS c",
+        "PATTERN (EVERY (e1=S -> e2=S -> e3=S)) WITHIN 5 SECONDS",
+        &[
+            ("S", 0, 1),
+            ("S", 1000, 2),
+            ("S", 6000, 3),
+            ("S", 7000, 4),
+            ("S", 8000, 5),
+        ],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[3, 4, 5]]));
+}
+
+/// A count first element whose window is past WITHIN cannot complete
+#[tokio::test]
+async fn pattern_test_within_count_window_expires() {
+    let out = run_id_pattern(
+        "b INT",
+        "e2.id AS b",
+        "PATTERN (e1=A{2} -> e2=B) WITHIN 5 SECONDS",
+        &[("A", 0, 1), ("A", 7000, 2), ("B", 8000, 3)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[]));
+}
+
+/// AND with WITHIN. The second side comes too late.
+#[tokio::test]
+async fn pattern_test_within_and_late() {
+    let out = run_pair_pattern(
+        "PATTERN (e1=A AND e2=B) WITHIN 5 SECONDS",
+        &[("A", 0, 1), ("B", 6000, 2)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[]));
+}
+
+/// AND without EVERY has one instance. Once it expires, later events do not match,
+/// the same as `e1=A -> e2=B`.
+#[tokio::test]
+async fn pattern_test_within_and_does_not_restart_after_expiry() {
+    let from = "PATTERN (e1=A AND e2=B) WITHIN 5 SECONDS";
+    let fresh_pair_after =
+        run_pair_pattern(from, &[("A", 0, 1), ("B", 6000, 2), ("A", 7000, 3)]).await;
+    assert_eq!(fresh_pair_after, int_rows(&[]));
+
+    let second_wait_on_time =
+        run_pair_pattern(from, &[("A", 0, 1), ("A", 3000, 3), ("B", 6000, 2)]).await;
+    assert_eq!(second_wait_on_time, int_rows(&[]));
+}
+
+/// EVERY AND with WITHIN. An expired side is dropped, then a fresh pair matches.
+#[tokio::test]
+async fn pattern_test_every_within_and() {
+    let out = run_pair_pattern(
+        "PATTERN (EVERY (e1=A AND e2=B)) WITHIN 5 SECONDS",
+        &[("A", 0, 1), ("B", 6000, 2), ("A", 7000, 3)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[3, 2]]));
+}
+
+/// OR with WITHIN. Each event completes a match at once, so WITHIN never drops one.
+#[tokio::test]
+async fn pattern_test_every_within_or() {
+    let out = run_pair_pattern(
+        "PATTERN (EVERY (e1=A OR e2=B)) WITHIN 5 SECONDS",
+        &[("A", 0, 1), ("B", 60_000, 2)],
+    )
+    .await;
+    assert_eq!(
+        out,
+        vec![
+            vec![AttributeValue::Int(1), AttributeValue::Null],
+            vec![AttributeValue::Null, AttributeValue::Int(2)],
+        ]
+    );
+}
+
+/// Without EVERY, an AND event that arrives out of order, too early to pair with the
+/// waiting event, is ignored. It does not end the instance when it would have expired.
+#[tokio::test]
+async fn pattern_test_within_and_ignores_too_early_event() {
+    let out = run_pair_pattern(
+        "PATTERN (e1=A AND e2=B) WITHIN 5 SECONDS",
+        &[("A", 100_000, 1), ("B", 90_000, 9), ("B", 101_000, 20)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[1, 20]]));
+}
+
+/// With EVERY, an AND event pairs with a waiting event that fits even when an older
+/// waiting event in front of it is out of reach
+#[tokio::test]
+async fn pattern_test_every_within_and_pairs_behind_front() {
+    let out = run_pair_pattern(
+        "PATTERN (EVERY (e1=A AND e2=B)) WITHIN 5 SECONDS",
+        &[("A", 100_000, 1), ("A", 90_000, 9), ("B", 91_000, 2)],
+    )
+    .await;
+    assert_eq!(out, int_rows(&[&[9, 2]]));
+}
+
+/// Runs `INSERT INTO A SELECT e2.id AS id FROM <from>`, so the pattern's output goes
+/// back into its own input stream A, and returns every event seen on A. Sends A(1) at
+/// 0 and B(2) at 1000. Panics if the runtime gets stuck.
+async fn run_feeding_own_input(from: &str) -> Vec<Vec<AttributeValue>> {
+    let app = format!(
+        "CREATE STREAM A (id INT);\n\
+         CREATE STREAM B (id INT);\n\
+         INSERT INTO A\n\
+         SELECT e2.id AS id\n\
+         FROM {from};\n"
+    );
+    let runner = AppRunner::new(&app, "A").await;
+    run_within_deadline(
+        "pattern feeding its own input",
+        DEADLOCK_DEADLINE,
+        move || {
+            runner.send_with_ts("A", 0, vec![AttributeValue::Int(1)]);
+            runner.send_with_ts("B", 1000, vec![AttributeValue::Int(2)]);
+            runner.shutdown()
+        },
+    )
+}
+
+/// A WITHIN pattern whose output goes back into one of its own input streams. Each
+/// processor checks WITHIN only on its own state, so nothing locks another
+/// processor while the output feeds back.
+#[tokio::test]
+async fn pattern_test_within_output_feeds_own_input() {
+    let out = run_feeding_own_input("PATTERN (e1=A -> e2=B) WITHIN 5 SECONDS").await;
+    assert_eq!(out, int_rows(&[&[1], &[2]]));
+}
+
+/// The same for AND. A match is sent on after the pattern state is unlocked, so the
+/// output arriving back on A does not lock it again.
+#[tokio::test]
+async fn pattern_test_within_and_output_feeds_own_input() {
+    let out = run_feeding_own_input("PATTERN (EVERY (e1=A AND e2=B)) WITHIN 5 SECONDS").await;
+    assert_eq!(out, int_rows(&[&[1], &[2]]));
+}
+
+/// SEQUENCE with WITHIN. A late B does not complete the match, and a B on time does.
+/// SEQUENCE does not restart after its first instance yet (#57), so each case runs
+/// in its own app.
+#[tokio::test]
+async fn pattern_test_sequence_within() {
+    let app = "\
+        CREATE STREAM S (kind STRING, id INT);\n\
+        CREATE STREAM Out (a INT, b INT);\n\
+        INSERT INTO Out\n\
+        SELECT e1.id AS a, e2.id AS b\n\
+        FROM SEQUENCE (e1=S[e1.kind = 'A'] -> e2=S[e2.kind = 'B']) WITHIN 5 SECONDS;\n";
+    let ev = |kind: &str, id: i32| {
+        vec![
+            AttributeValue::String(kind.to_string()),
+            AttributeValue::Int(id),
+        ]
+    };
+
+    let late = AppRunner::new(app, "Out").await;
+    late.send_with_ts("S", 0, ev("A", 1));
+    late.send_with_ts("S", 6000, ev("B", 2));
+    assert_eq!(late.shutdown().len(), 0);
+
+    let on_time = AppRunner::new(app, "Out").await;
+    on_time.send_with_ts("S", 0, ev("A", 1));
+    on_time.send_with_ts("S", 4000, ev("B", 2));
+    assert_eq!(
+        on_time.shutdown(),
+        vec![vec![AttributeValue::Int(1), AttributeValue::Int(2)]]
+    );
 }
 
 // ============================================================================

@@ -145,6 +145,9 @@ pub fn build_pattern_chain_with_within(
         builder.add_step(PatternStepConfig::new(alias, stream_name, min, max));
     }
 
+    // The builder gives every processor the limit, measured from the first event
+    builder.set_within(within_time_ms);
+
     let mut chain = builder
         .build(app_ctx, query_ctx)
         .expect("Failed to build chain");
@@ -152,21 +155,6 @@ pub fn build_pattern_chain_with_within(
     chain.init();
 
     chain.setup_cloners(stream_defs);
-
-    // Set the WITHIN time on the first processor, where the pattern starts
-    chain.pre_processors[0]
-        .lock()
-        .unwrap()
-        .set_within_time(within_time_ms);
-
-    // Later processors check the WITHIN limit against the start state ids
-    for i in 1..chain.pre_processors.len() {
-        chain.pre_processors_concrete[i]
-            .lock()
-            .unwrap()
-            .stream_processor
-            .set_start_state_ids(vec![0]); // measure from position 0, the first event
-    }
 
     // CRITICAL: move the initial state from new_list to pending_list so the first
     // step is ready to match events

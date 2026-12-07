@@ -31,8 +31,36 @@ use crate::core::event::state::state_event_cloner::StateEventCloner;
 use crate::core::event::stream::stream_event::StreamEvent;
 use crate::core::event::stream::stream_event_cloner::StreamEventCloner;
 use crate::core::query::processor::{ProcessingMode, Processor};
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
+
+/// True when `now` is more than `within` milliseconds after `start`, so something that
+/// started at `start` has expired. A `now` at or before `start` never expires it.
+///
+/// Exact over the whole i64 range, with no overflow. `within` must be positive.
+pub(crate) fn is_past_within(start: i64, now: i64, within: i64) -> bool {
+    now > start && now.abs_diff(start) > within as u64
+}
+
+/// True when `a` and `b` are at most `within` milliseconds apart, in either order.
+///
+/// Exact over the whole i64 range, with no overflow. `within` must be positive.
+pub(crate) fn is_within_reach(a: i64, b: i64, within: i64) -> bool {
+    a.abs_diff(b) <= within as u64
+}
+
+/// Timestamp of the newest event in `state_event`, across every position and every
+/// event of a count chain. None when the state holds no events.
+fn newest_event_time(state_event: &StateEvent) -> Option<i64> {
+    state_event
+        .stream_events
+        .iter()
+        .flatten()
+        .flat_map(|head| std::iter::successors(Some(head as &dyn ComplexEvent), |e| e.get_next()))
+        .map(|e| e.get_timestamp())
+        .max()
+}
 
 /// Whether a chain follows PATTERN or SEQUENCE rules.
 ///
@@ -286,39 +314,79 @@ impl StreamPreStateProcessor {
         }
     }
 
-    /// True when a pending state is past the WITHIN limit at `current_timestamp`.
+    /// True when `test` holds for the timestamp of any start event of `state_event`.
     ///
-    /// Always false with no limit set. With `start_state_ids` set, checks the events
-    /// at those positions, so for A -> B -> C within 5 sec it checks
-    /// (current_time - A.timestamp) > 5 sec and not (current_time - C.timestamp).
-    /// Without them, checks every filled position. Ages are absolute values, so events
-    /// in the future count too.
-    fn is_expired(&self, state_event: &StateEvent, current_timestamp: i64) -> bool {
-        let within = match self.within_time {
-            Some(w) => w,
-            None => return false,
-        };
-
-        if !self.start_state_ids.is_empty() {
-            for &start_id in &self.start_state_ids {
-                if let Some(start_event) = state_event.get_stream_event(start_id) {
-                    let age = (current_timestamp - start_event.timestamp).abs();
-                    if age > within {
-                        return true;
-                    }
-                }
-            }
+    /// Start events are the events at `start_state_ids`, or every filled position when
+    /// none are set. For a count step only the first event of the chain is a start event.
+    fn any_start_time(&self, state_event: &StateEvent, test: impl Fn(i64) -> bool) -> bool {
+        if self.start_state_ids.is_empty() {
+            state_event
+                .stream_events
+                .iter()
+                .flatten()
+                .any(|e| test(e.timestamp))
         } else {
-            // No start positions set, so any filled position that is too old expires it
-            for stream in state_event.stream_events.iter().flatten() {
-                let age = (current_timestamp - stream.timestamp).abs();
-                if age > within {
-                    return true;
-                }
-            }
+            self.start_state_ids
+                .iter()
+                .filter_map(|&id| state_event.get_stream_event(id))
+                .any(|e| test(e.timestamp))
         }
+    }
 
-        false
+    /// True when `now` is more than the WITHIN limit after the start of `state_event`,
+    /// so the state can never complete and can be dropped.
+    ///
+    /// For A -> B -> C within 5 sec it checks `now - A.timestamp > 5 sec`, not the time
+    /// since B. A gap of exactly the limit is not expired. A `now` earlier than the
+    /// start never expires the state, so a late event that arrives out of order cannot
+    /// drop a partial match that is still valid. Always false with no limit set.
+    pub(crate) fn is_expired(&self, state_event: &StateEvent, now: i64) -> bool {
+        let Some(within) = self.within_time else {
+            return false;
+        };
+        self.any_start_time(state_event, |start| is_past_within(start, now, within))
+    }
+
+    /// True when an event at `event_time` is within the WITHIN limit of the start of
+    /// `state_event`, before or after it, so the event may join the state.
+    ///
+    /// Always true with no limit set.
+    pub(crate) fn is_within(&self, state_event: &StateEvent, event_time: i64) -> bool {
+        let Some(within) = self.within_time else {
+            return true;
+        };
+        !self.any_start_time(state_event, |start| {
+            !is_within_reach(start, event_time, within)
+        })
+    }
+
+    /// Drop the expired states at the front of `states`, stopping at the first one
+    /// that is still valid.
+    ///
+    /// States are queued in arrival order, which for input in time order mostly follows
+    /// start order, so this costs little per event. An expired state behind a valid one
+    /// stays until the matching loop or `expire_events` drops it. Does nothing with no
+    /// limit.
+    pub(crate) fn drop_expired_front(&self, states: &mut VecDeque<StateEvent>, now: i64) {
+        if self.within_time.is_none() {
+            return;
+        }
+        while states.front().is_some_and(|s| self.is_expired(s, now)) {
+            states.pop_front();
+        }
+    }
+
+    /// Add a state passed on from the previous step to the end of the new list.
+    ///
+    /// With a WITHIN limit, first drops the expired states at the front of the new list,
+    /// measured at the newest event in `state_event`. Without this a step whose stream
+    /// gets no events would keep every forwarded state, since only its own events move
+    /// the new list to pending, where the matching loop checks expiry.
+    pub(crate) fn push_new_state(&self, state: &mut StreamPreState, state_event: StateEvent) {
+        if let Some(now) = newest_event_time(&state_event) {
+            self.drop_expired_front(state.get_new_list_mut(), now);
+        }
+        state.add_to_new_list(state_event);
     }
 
     /// Copy a StreamEvent with the cloner, or with a plain clone when none is set
@@ -485,7 +553,7 @@ impl PreStateProcessor for StreamPreStateProcessor {
 
         // Always adds. The Java version only adds in Sequence mode when the list is
         // empty. That rule is not ported.
-        state.add_to_new_list(state_event);
+        self.push_new_state(&mut state, state_event);
         state.mark_state_changed();
 
         self.shared_state.mark_state_changed();
@@ -581,6 +649,12 @@ impl PreStateProcessor for StreamPreStateProcessor {
         let mut state_changed = false;
 
         for (idx, pending_state) in pending_states.iter().enumerate() {
+            // A state past the WITHIN limit can never complete, so drop it unmatched
+            if self.is_expired(pending_state, stream_event.timestamp) {
+                pending_to_remove.push(idx);
+                continue;
+            }
+
             let mut candidate_state = self.clone_state_event(pending_state);
 
             let cloned_stream = self.clone_stream_event(&stream_event);
@@ -591,8 +665,12 @@ impl PreStateProcessor for StreamPreStateProcessor {
 
             candidate_state.set_event(self.state_id, cloned_stream);
 
-            // The condition sees every event so far, including this one at state_id
-            if self.matches_condition(&candidate_state) {
+            // The condition sees every event so far, including this one at state_id. An
+            // event more than WITHIN before the start does not match, like a failed
+            // condition.
+            if self.is_within(pending_state, stream_event.timestamp)
+                && self.matches_condition(&candidate_state)
+            {
                 return_events.push(candidate_state.clone());
 
                 // Sent to the post processor later, after the lock is released
@@ -675,20 +753,18 @@ impl PreStateProcessor for StreamPreStateProcessor {
     }
 
     fn expire_events(&mut self, timestamp: i64) {
+        if self.within_time.is_none() {
+            return;
+        }
+        // A full sweep of both lists, unlike the front only drop done per event.
+        // Nothing is notified about the dropped states.
         let mut state = self.state.lock().unwrap();
-        let pending_list_mut = state.get_pending_list_mut();
-
-        // Drop expired states from pending. Nothing is notified here.
-        pending_list_mut.retain(|state_event| {
-            if self.is_expired(state_event, timestamp) {
-                // Unused copy, left from a plan to track expired states
-                let _expired = state_event.clone();
-
-                false
-            } else {
-                true
-            }
-        });
+        state
+            .get_pending_list_mut()
+            .retain(|s| !self.is_expired(s, timestamp));
+        state
+            .get_new_list_mut()
+            .retain(|s| !self.is_expired(s, timestamp));
     }
 
     fn state_id(&self) -> usize {
@@ -1104,6 +1180,86 @@ mod tests {
         processor.expire_events(4000);
         // Not expired yet (age = 3000 < 5000)
         assert_eq!(processor.pending_count(), 1);
+    }
+
+    /// One filled position with an event at `timestamp`
+    fn state_started_at(timestamp: i64) -> StateEvent {
+        let mut state = StateEvent::new(1, 0);
+        state.set_event(0, StreamEvent::new(timestamp, 1, 0, 0));
+        state
+    }
+
+    #[test]
+    fn test_within_checks_are_signed_and_inclusive() {
+        let mut processor = create_test_processor(1, false, StateType::Pattern);
+        processor.set_within_time(5000);
+        let state = state_started_at(10_000);
+
+        // A gap of exactly the limit is still inside
+        assert!(!processor.is_expired(&state, 15_000));
+        assert!(processor.is_within(&state, 15_000));
+        assert!(processor.is_expired(&state, 15_001));
+
+        // An event far before the start cannot join, but it does not expire the state,
+        // so a late out of order event cannot drop a valid partial match
+        assert!(!processor.is_within(&state, 4_000));
+        assert!(!processor.is_expired(&state, 4_000));
+    }
+
+    #[test]
+    fn test_within_checks_do_not_overflow() {
+        let mut processor = create_test_processor(1, false, StateType::Pattern);
+        processor.set_within_time(5000);
+        let state = state_started_at(1_700_000_000_000);
+
+        assert!(!processor.is_expired(&state, i64::MIN));
+        assert!(!processor.is_within(&state, i64::MIN));
+        assert!(processor.is_expired(&state, i64::MAX));
+        assert!(!processor.is_within(&state, i64::MAX));
+    }
+
+    #[test]
+    fn test_add_state_drops_expired_front_of_new_list() {
+        let mut processor = create_test_processor(1, false, StateType::Pattern);
+        processor.set_within_time(5000);
+
+        // Without events on this step's stream, forwarded states stay in the new list
+        processor.add_state(state_started_at(1000));
+        processor.add_state(state_started_at(2000));
+        assert_eq!(processor.new_count(), 2);
+
+        // A state forwarded at 6500 expires the one that started at 1000 only
+        processor.add_state(state_started_at(6500));
+        assert_eq!(processor.new_count(), 2);
+    }
+
+    #[test]
+    fn test_expire_events_sweeps_new_list() {
+        let mut processor = create_test_processor(1, false, StateType::Pattern);
+        processor.set_within_time(5000);
+        processor.add_state(state_started_at(1000));
+        processor.add_state(state_started_at(9000));
+
+        processor.expire_events(10_000);
+        assert_eq!(processor.new_count(), 1);
+    }
+
+    #[test]
+    fn test_process_drops_expired_and_keeps_too_early_states() {
+        let mut processor = create_test_processor(1, false, StateType::Pattern);
+        processor.set_within_time(5000);
+        processor.add_state(state_started_at(10_000));
+        processor.update_state();
+
+        // 6 s before the start. No match, but the state stays.
+        processor.process_and_return(Some(Box::new(StreamEvent::new(4_000, 1, 0, 0))));
+        assert_eq!(processor.pending_count(), 1);
+
+        // 6 s after the start. The state is dropped without a match.
+        let result =
+            processor.process_and_return(Some(Box::new(StreamEvent::new(16_000, 1, 0, 0))));
+        assert!(result.is_none());
+        assert_eq!(processor.pending_count(), 0);
     }
 
     // ===== State Change Tracking =====

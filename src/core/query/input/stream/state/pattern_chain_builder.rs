@@ -229,8 +229,10 @@ impl PatternChainBuilder {
         self.elements.push(PatternElement::LogicalGroup(group));
     }
 
-    /// Set the WITHIN limit in milliseconds. It is applied to the first element's
-    /// processors.
+    /// Set the WITHIN limit in milliseconds, on event time.
+    ///
+    /// Every pre processor gets the limit. A partial match expires once the incoming
+    /// event is more than this many milliseconds from the first element's event.
     pub fn set_within(&mut self, duration_ms: i64) {
         self.within_duration_ms = Some(duration_ms);
     }
@@ -369,6 +371,10 @@ impl PatternChainBuilder {
 
         let mut current_state_id: usize = 0;
 
+        // StateEvent positions of the first element. WITHIN is measured from the events
+        // at these positions, so A -> B -> C checks C against A and not against B.
+        let first_element_state_ids: Vec<usize> = (0..self.elements[0].state_count()).collect();
+
         for (elem_idx, element) in self.elements.iter().enumerate() {
             let is_first_element = elem_idx == 0;
 
@@ -384,11 +390,14 @@ impl PatternChainBuilder {
                         query_context.clone(),
                     )));
 
-                    // WITHIN applies only to the first element
-                    if is_first_element {
-                        if let Some(within_ms) = self.within_duration_ms {
-                            pre.lock().unwrap().set_within_time(within_ms);
-                        }
+                    // Every step gets the WITHIN limit, since later steps hold the
+                    // partial matches. Age is measured from the first element's events.
+                    if let Some(within_ms) = self.within_duration_ms {
+                        let mut pre_guard = pre.lock().unwrap();
+                        pre_guard.set_within_time(within_ms);
+                        pre_guard
+                            .stream_processor
+                            .set_start_state_ids(first_element_state_ids.clone());
                     }
 
                     if let Some(condition) = step.condition.clone() {
@@ -447,11 +456,13 @@ impl PatternChainBuilder {
                         .unwrap()
                         .set_partner_processor(left_pre.clone());
 
-                    // WITHIN applies only to the first element, so both sides here
-                    if is_first_element {
-                        if let Some(within_ms) = self.within_duration_ms {
-                            left_pre.lock().unwrap().set_within_time(within_ms);
-                            right_pre.lock().unwrap().set_within_time(within_ms);
+                    // Both sides of every group get the WITHIN limit, measured from the
+                    // first element's events like a step
+                    if let Some(within_ms) = self.within_duration_ms {
+                        for side in [&left_pre, &right_pre] {
+                            let mut side_guard = side.lock().unwrap();
+                            side_guard.set_within_time(within_ms);
+                            side_guard.set_start_state_ids(first_element_state_ids.clone());
                         }
                     }
 

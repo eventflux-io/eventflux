@@ -668,7 +668,8 @@ INSERT INTO FastBruteForce;
 ```
 
 **Implementation**:
-- Time-based: `set_within_time(duration_ms)` on first PreStateProcessor
+- Time-based: `set_within_time(duration_ms)` on every PreStateProcessor, measured from
+  the first element's events (see PATTERN_PROCESSING.md section 4.7)
 - Event-count: `set_within_event_count(count)` on first PreStateProcessor
 
 ---

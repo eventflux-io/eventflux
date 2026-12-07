@@ -187,12 +187,37 @@ Semantics:
 
 Syntax: `... WITHIN 10 MINUTES`
 
-Implementation:
-- `set_within_time()` on first processor
-- `expire_events()` removes expired states
-- Reactive validation (checks on event arrival)
+Semantics: event time, measured from the first element's events. A gap of exactly
+the limit still matches. `WITHIN 0` means no limit.
 
-Proactive expiry (via TimerWheel) deferred to Phase 3.
+Implementation:
+- `PatternChainBuilder::build` calls `set_within_time()` on every pre processor, since
+  later steps hold the partial matches. It also sets `start_state_ids` to the first
+  element's positions, so `A -> B -> C` checks C against A, not B.
+- Each processor checks only its own state, so no processor locks another and a query
+  whose output feeds its own input cannot deadlock:
+  - When an event arrives, expired pending states are dropped and never matched
+    (`StreamPreStateProcessor::is_expired`). An event more than the limit before a
+    state's start cannot join it but does not drop it (`is_within`), so a late out of
+    order event cannot wipe valid partial matches.
+  - `add_state` drops expired states at the front of the new list
+    (`push_new_state`), so a step whose stream is quiet does not keep every forwarded
+    state.
+  - The count processor drops expired pending states at the front before its event
+    filter can return early.
+  - Front drops stop at the first valid state, so they cost little per event for input
+    in time order. The matching loop catches expired states behind a valid one.
+- `expire_events()` sweeps both lists fully. The SQL runtime does not need it.
+- SQL `A AND B` / `A OR B` (`LogicalPatternState` in
+  `src/core/query/input/stream/state/logical_pattern.rs`): expired waiting events are
+  popped from the front of each queue, and a partner is the oldest waiting event within
+  the limit, so an out of order event still pairs. Without EVERY the first waiting event
+  starts the single instance. An event that cannot pair with it is ignored, and an
+  expiry finishes the pattern. Matches are sent on after the state lock is released, so
+  output that feeds one of the pattern's own input streams cannot deadlock.
+
+Proactive expiry (via TimerWheel), which would free state with no new events at all, is
+deferred to Phase 3.
 
 ---
 

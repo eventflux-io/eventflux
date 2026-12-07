@@ -446,11 +446,7 @@ fn test_every_with_count_quantifiers() {
 ///
 /// Pattern: EVERY (e1=A{1} -> e2=B{1}) WITHIN 5 seconds
 /// Events: A(1)@t0, B(2)@t1 (within), A(3)@t2, B(4)@t10 (timeout)
-///
-/// Today this gives 2 matches. The test records a known limitation, where WITHIN
-/// expiry may not be fully wired into the EVERY restart. The expected result is
-/// 1 match, with the second one timing out. How expiry interacts with the EVERY
-/// loopback still needs looking into.
+/// Expected: 1 match, A(1)->B(2). The second instance times out.
 #[test]
 fn test_every_with_within() {
     let (app_ctx, query_ctx) = create_test_contexts();
@@ -540,17 +536,16 @@ fn test_every_with_within() {
         collector.get_outputs().len()
     );
 
-    // Today both sequences match, because WITHIN expiry is not fully wired in.
-    // TODO: Look into expiry with the EVERY restart. This should give 1 match.
+    // Only A(1)->B(2) matches. B(4) is 8 s after A(3), past the 5 s limit.
     let collected = collector.get_outputs();
     assert_eq!(
         collected.len(),
-        2,
-        "Current behavior: WITHIN expiration not integrated with EVERY, got {} matches",
+        1,
+        "Expected only A(1)->B(2), got {} matches",
         collected.len()
     );
-
-    println!("Test completed: EVERY with WITHIN (note: expiration integration pending)");
+    let first = collected[0].get_stream_event(0).expect("e1 missing");
+    assert_eq!(first.before_window_data[0], AttributeValue::Long(1));
 }
 
 /// Test EVERY with longer chain

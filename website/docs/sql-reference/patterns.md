@@ -321,7 +321,16 @@ FROM PATTERN (e1=A -> e2=B -> e3=C) WITHIN 10 MINUTES;
 FROM PATTERN (e1=Login -> e2=DataAccess) WITHIN 1 HOUR;
 ```
 
-Events outside the time window are discarded from pending pattern states.
+### How WITHIN Is Measured
+
+- WITHIN uses event time (the event timestamp), not wall clock time.
+- The limit is measured from the first event of the match. In `A -> B -> C WITHIN 5 SECONDS`, C must arrive at most 5 seconds after A, even if B arrived on time.
+- A gap of exactly the limit still matches. Only a longer gap expires.
+- A partial match past the limit is dropped and can no longer complete. Each step drops its own expired partial matches as events arrive, so for input in time order WITHIN also bounds pattern state.
+- An event that arrives out of order, more than the limit before a partial match started, cannot join that match. It does not drop the match either, so a later on-time event can still complete it.
+- With EVERY, new instances keep starting, so an expired instance does not block later matches. Without EVERY the pattern has one instance, and once it expires the pattern does not match again.
+- For `A AND B`, both events must be within the limit of each other. `A OR B` completes on a single event, so WITHIN never drops it.
+- `WITHIN 0` means no limit.
 
 ## Filter Conditions
 

@@ -26,6 +26,21 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::fmt::Debug;
 
+/// Calls `f` on each StreamEvent of a chunk, in order. A chunk is a list of events
+/// linked through `next`. Each event is unlinked before `f` sees it, so cloning it
+/// copies only that one event. Other event kinds are skipped.
+pub fn for_each_stream_event(
+    mut chunk: Option<Box<dyn ComplexEvent>>,
+    mut f: impl FnMut(&StreamEvent),
+) {
+    while let Some(mut event) = chunk {
+        chunk = event.set_next(None);
+        if let Some(stream_event) = event.as_any().downcast_ref::<StreamEvent>() {
+            f(stream_event);
+        }
+    }
+}
+
 /// The [`ComplexEvent`] used for single stream processing.
 ///
 /// Cloning also clones every event after it in the chain.
