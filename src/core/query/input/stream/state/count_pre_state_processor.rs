@@ -102,6 +102,12 @@ impl CountPreStateProcessor {
         }
     }
 
+    /// Add a state to the end of the pending list, so a later event can extend it
+    fn keep_pending(&self, state_event: StateEvent) {
+        let mut state = self.stream_processor.state.lock().unwrap();
+        state.get_pending_list_mut().push_back(state_event);
+    }
+
     /// Set the element filter of this step, replacing any set before
     pub fn set_condition(&mut self, condition: StepCondition) {
         self.condition = Some(condition);
@@ -157,7 +163,8 @@ impl PreStateProcessor for CountPreStateProcessor {
         // Unlike the plain stream processor, adding a state does not mark the state as
         // changed. process_and_return does that only when a count reaches max_count.
         let mut state = self.stream_processor.state.lock().unwrap();
-        state.add_to_new_list(state_event);
+        self.stream_processor
+            .push_new_state(&mut state, state_event);
     }
 
     fn add_every_state(&mut self, state_event: StateEvent) {
@@ -200,6 +207,14 @@ impl PreStateProcessor for CountPreStateProcessor {
             None => return None,
         };
 
+        // Drop expired states at the front of pending before the filter can return
+        // early, so a stream whose events all fail the filter still frees old states
+        {
+            let mut state_guard = self.stream_processor.state.lock().unwrap();
+            self.stream_processor
+                .drop_expired_front(state_guard.get_pending_list_mut(), stream_event.timestamp);
+        }
+
         // A filter on the event alone gives the same answer for every pending state, so
         // check it once. A failing event changes nothing at this step.
         let state_filter = match &self.condition {
@@ -226,6 +241,12 @@ impl PreStateProcessor for CountPreStateProcessor {
             state_guard.get_pending_list_mut().clear();
             cloned
         };
+
+        // A state past the WITHIN limit can never complete, so drop it. This also catches
+        // expired states behind a valid one, which the front only drop above skips.
+        // Empty states hold no events and never expire, so the start state still takes
+        // new events.
+        pending_states.retain(|s| !self.stream_processor.is_expired(s, stream_event.timestamp));
 
         // At an EVERY start state, drop states that already hold events at later
         // positions, such as StateEvent{A(1), B(2)}. They are finished matches that
@@ -271,6 +292,16 @@ impl PreStateProcessor for CountPreStateProcessor {
         let mut any_state_completed = false;
 
         for mut state_event in pending_states {
+            // An event more than WITHIN before the start cannot join this state. Keep
+            // the state pending as it was.
+            if !self
+                .stream_processor
+                .is_within(&state_event, stream_event.timestamp)
+            {
+                self.keep_pending(state_event);
+                continue;
+            }
+
             let cloned_stream = stream_cloner.copy_stream_event(stream_event);
             state_event.add_event(state_id, cloned_stream);
 
@@ -280,8 +311,7 @@ impl PreStateProcessor for CountPreStateProcessor {
             if let Some(filter) = &state_filter {
                 if !state_filter_passes(filter.as_ref(), &mut state_event, stream_event.timestamp) {
                     state_event.remove_last_event(state_id);
-                    let mut state_guard = self.stream_processor.state.lock().unwrap();
-                    state_guard.get_pending_list_mut().push_back(state_event);
+                    self.keep_pending(state_event);
                     continue;
                 }
             }
@@ -297,23 +327,18 @@ impl PreStateProcessor for CountPreStateProcessor {
                     // Full. Drop it from pending.
                     any_state_completed = true;
                 } else {
-                    // Room for more events. Keep it pending.
-                    let mut state_guard = self.stream_processor.state.lock().unwrap();
-                    state_guard.get_pending_list_mut().push_back(state_event);
+                    // Room for more events
+                    self.keep_pending(state_event);
                 }
             } else if count < self.min_count {
-                // Too few events yet. Keep it pending.
-                let mut state_guard = self.stream_processor.state.lock().unwrap();
-                state_guard.get_pending_list_mut().push_back(state_event);
+                // Too few events yet
+                self.keep_pending(state_event);
             } else {
                 // count > max_count should not happen. Remove the new event and keep the
                 // state pending. Dropping it would lose the whole chain, and later events
-                // could never reach min_count.
+                // could never reach min_count. After the trim the count is max_count.
                 state_event.remove_last_event(state_id);
-
-                // After the trim the count should be exactly max_count
-                let mut state_guard = self.stream_processor.state.lock().unwrap();
-                state_guard.get_pending_list_mut().push_back(state_event);
+                self.keep_pending(state_event);
             }
         }
 
@@ -347,8 +372,7 @@ impl PreStateProcessor for CountPreStateProcessor {
                 }
 
                 if new_window_count < self.max_count {
-                    let mut state_guard = self.stream_processor.state.lock().unwrap();
-                    state_guard.get_pending_list_mut().push_back(new_window);
+                    self.keep_pending(new_window);
                 }
             }
         }
@@ -1147,21 +1171,75 @@ mod tests {
         pre_proc.add_state(initial_state);
         pre_proc.update_state();
 
-        // Send event at timestamp 100
+        // Event at 100. init() and add_state each left an empty state, so two windows
+        // now hold one event each.
         let mut event1 = StreamEvent::new(0, 0, 0, 0);
         event1.timestamp = 100;
-        let _result1 = pre_proc.process_and_return(Some(Box::new(event1)));
+        pre_proc.process_and_return(Some(Box::new(event1)));
+        assert_eq!(pre_proc.stream_processor.pending_count(), 2);
 
-        // Expire events before timestamp 1100
+        // At 1100 the windows are exactly 1000 ms old, which is still inside the limit
         pre_proc.expire_events(1100);
+        assert_eq!(pre_proc.stream_processor.pending_count(), 2);
 
-        // Send another event after expiry
+        // At 1200 both windows are past the limit and are dropped without completing
         let mut event2 = StreamEvent::new(0, 0, 0, 0);
         event2.timestamp = 1200;
-        let _result2 = pre_proc.process_and_return(Some(Box::new(event2)));
-
-        // State should not be changed due to expiry
+        pre_proc.process_and_return(Some(Box::new(event2)));
         assert!(!pre_proc.has_state_changed());
+        assert_eq!(pre_proc.stream_processor.pending_count(), 0);
+    }
+
+    /// Expired windows are dropped even when every event fails the step's filter, so a
+    /// busy stream of non matching events does not keep old state alive
+    #[test]
+    fn test_expired_windows_dropped_when_filter_rejects_event() {
+        use crate::core::event::stream::stream_event::StreamEvent;
+        use crate::core::executor::constant_expression_executor::ConstantExpressionExecutor;
+        use crate::query_api::definition::attribute::Type as ApiAttributeType;
+
+        let (mut pre_proc, _post_proc) = create_wired_processors(2, 2); // A{2}
+        pre_proc.set_within_time(1000);
+        pre_proc.update_state();
+
+        let mut first = StreamEvent::new(0, 0, 0, 0);
+        first.timestamp = 100;
+        pre_proc.process_and_return(Some(Box::new(first)));
+        assert_eq!(pre_proc.stream_processor.pending_count(), 1);
+
+        // From now on every event fails the filter
+        pre_proc.set_condition(StepCondition::Event(Arc::new(
+            ConstantExpressionExecutor::new(AttributeValue::Bool(false), ApiAttributeType::BOOL),
+        )));
+        let mut rejected = StreamEvent::new(0, 0, 0, 0);
+        rejected.timestamp = 5000;
+        pre_proc.process_and_return(Some(Box::new(rejected)));
+        assert_eq!(pre_proc.stream_processor.pending_count(), 0);
+    }
+
+    /// A pending window past WITHIN is dropped at match time, without an
+    /// expire_events() call, so a late event cannot complete it
+    #[test]
+    fn test_process_drops_expired_window_without_expire_call() {
+        use crate::core::event::stream::stream_event::StreamEvent;
+
+        let (mut pre_proc, _post_proc) = create_wired_processors(2, 2); // A{2}
+        pre_proc.set_within_time(1000);
+        pre_proc.update_state();
+
+        let mut first = StreamEvent::new(0, 0, 0, 0);
+        first.timestamp = 100;
+        pre_proc.process_and_return(Some(Box::new(first)));
+        assert_eq!(pre_proc.stream_processor.pending_count(), 1);
+
+        // 1500 ms after the first event, past the 1000 ms limit
+        let mut late = StreamEvent::new(0, 0, 0, 0);
+        late.timestamp = 1600;
+        pre_proc.process_and_return(Some(Box::new(late)));
+
+        // The window never reached 2 events. Not an EVERY start, so nothing reopens.
+        assert!(!pre_proc.has_state_changed());
+        assert_eq!(pre_proc.stream_processor.pending_count(), 0);
     }
 
     // ============================================================================

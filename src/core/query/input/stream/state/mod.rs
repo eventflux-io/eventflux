@@ -17,6 +17,7 @@
 
 // Core pattern processors
 pub mod every_loop_back; // EVERY loop back handed to a pre processor without locking it
+pub mod logical_pattern; // Runtime for SQL `A AND B` and `A OR B` patterns
 pub mod logical_post_state_processor; // AND/OR PostStateProcessor
 pub mod logical_pre_state_processor; // AND/OR PreStateProcessor
 pub mod post_state_processor; // Trait for the step that handles a match

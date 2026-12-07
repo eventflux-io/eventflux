@@ -19,7 +19,7 @@ use super::expression_parser::{parse_expression, ExpressionParserContext};
 use crate::core::config::eventflux_app_context::EventFluxAppContext;
 use crate::core::config::eventflux_query_context::EventFluxQueryContext;
 use crate::core::event::stream::meta_stream_event::MetaStreamEvent;
-use crate::core::event::stream::stream_event::StreamEvent;
+use crate::core::event::stream::stream_event::for_each_stream_event;
 use crate::core::executor::expression_executor::ExpressionExecutor;
 use crate::core::query::input::stream::join::{JoinProcessor, JoinSide, TableJoinProcessor};
 use crate::core::query::output::insert_into_stream_processor::InsertIntoStreamProcessor;
@@ -210,21 +210,6 @@ fn parse_bool_condition(
         ));
     }
     Ok(executor)
-}
-
-/// Calls `f` on each StreamEvent of a chunk, in order. A chunk is a list of events
-/// linked through `next`. Each event is unlinked before `f` sees it, so cloning it
-/// copies only that one event. Other event kinds are skipped.
-fn for_each_stream_event(
-    mut chunk: Option<Box<dyn ComplexEvent>>,
-    mut f: impl FnMut(&StreamEvent),
-) {
-    while let Some(mut event) = chunk {
-        chunk = event.set_next(None);
-        if let Some(stream_event) = event.as_any().downcast_ref::<StreamEvent>() {
-            f(stream_event);
-        }
-    }
 }
 
 /// One pattern element that an element filter can read.
@@ -1200,6 +1185,23 @@ impl QueryParser {
                 let is_every =
                     matches!(state_stream.state_element.as_ref(), StateElement::Every(_));
 
+                // WITHIN in milliseconds of event time, if given as a time, LONG or INT
+                // constant. Other constant kinds are ignored. A limit of 0 or less means
+                // no limit, as set_within_time treats it.
+                let within_ms = {
+                    use crate::query_api::expression::constant::ConstantValueWithFloat as Value;
+                    state_stream
+                        .within_time
+                        .as_ref()
+                        .and_then(|c| match c.get_value() {
+                            Value::Time(t) => Some(*t),
+                            Value::Long(l) => Some(*l),
+                            Value::Int(i) => Some(i64::from(*i)),
+                            _ => None,
+                        })
+                        .filter(|w| *w > 0)
+                };
+
                 match &pattern_type {
                     PatternType::Sequence(elements) => {
                         // Sequence patterns are built with PatternChainBuilder
@@ -1222,14 +1224,7 @@ impl QueryParser {
                             );
                         }
 
-                        // WITHIN, if given as a time, LONG or INT constant. Other constant
-                        // kinds are ignored.
-                        if let Some(within_time) = state_stream.within_time.as_ref().and_then(|c| match c.get_value() {
-                            crate::query_api::expression::constant::ConstantValueWithFloat::Time(t) => Some(*t),
-                            crate::query_api::expression::constant::ConstantValueWithFloat::Long(l) => Some(*l),
-                            crate::query_api::expression::constant::ConstantValueWithFloat::Int(i) => Some(*i as i64),
-                            _ => None,
-                        }) {
+                        if let Some(within_time) = within_ms {
                             builder.set_within(within_time);
                         }
 
@@ -1308,9 +1303,9 @@ impl QueryParser {
                         is_logical_pattern = true;
 
                         // Logical patterns use a simple processor with a shared buffer
-                        use crate::core::event::stream::stream_event_factory::StreamEventFactory;
-                        use crate::core::event::value::AttributeValue;
-                        use std::collections::VecDeque;
+                        use crate::core::query::input::stream::state::logical_pattern::{
+                            LogicalPatternState, LogicalSide, LogicalSideProcessor,
+                        };
 
                         let first_junction = stream_junction_map
                             .get(&left.stream_id)
@@ -1344,268 +1339,23 @@ impl QueryParser {
                             }
                         };
 
-                        // State shared by both sides of a logical pattern. Each side's
-                        // filter runs before an event is kept. OR emits each event at once
-                        // with NULLs for the other side. AND pairs an arriving event with
-                        // the oldest waiting event that fits the other side. The output
-                        // joins the first side's attributes, then the second side's, and
-                        // takes the timestamp of the event that completed the match.
-                        struct SharedLogicalState {
-                            is_and: bool,
-                            /// False without EVERY. The pattern then stops after its
-                            /// first match.
-                            is_every: bool,
-                            /// True once a pattern without EVERY has matched
-                            finished: bool,
-                            /// AND only. Waiting events that fit only the first side,
-                            /// only the second side, or both. At most one of the three
-                            /// holds events at a time, because an arriving event pairs
-                            /// with a waiting one whenever it can.
-                            first_only: VecDeque<StreamEvent>,
-                            second_only: VecDeque<StreamEvent>,
-                            either: VecDeque<StreamEvent>,
-                            first_len: usize,
-                            second_len: usize,
-                            first_filter: Option<Arc<dyn ExpressionExecutor>>,
-                            second_filter: Option<Arc<dyn ExpressionExecutor>>,
-                            factory: StreamEventFactory,
-                            next_processor: Option<Arc<Mutex<dyn Processor>>>,
-                        }
-
-                        impl SharedLogicalState {
-                            /// True when the event passes that side's filter, or the side
-                            /// has none. NULL counts as false.
-                            fn passes(&self, is_first: bool, event: &StreamEvent) -> bool {
-                                let filter = if is_first {
-                                    &self.first_filter
-                                } else {
-                                    &self.second_filter
-                                };
-                                filter.as_ref().is_none_or(|f| {
-                                    matches!(
-                                        f.execute(Some(event as &dyn ComplexEvent)),
-                                        Some(AttributeValue::Bool(true))
-                                    )
-                                })
-                            }
-
-                            /// Takes one event that may fill the first side, the second
-                            /// side, or both, and emits any match it completes. Each event
-                            /// fills at most one side.
-                            ///
-                            /// OR gives the event to the first side it fits. AND pairs it
-                            /// with the oldest waiting event that fits the other side, and
-                            /// keeps it waiting when there is none. An event that fits both
-                            /// sides waits undecided, so a later event can take either side
-                            /// against it. For `e1=S[v > 0] AND e2=S[v > 100]`, 200 then 50
-                            /// gives [50, 200].
-                            fn route(
-                                &mut self,
-                                fits_first: bool,
-                                fits_second: bool,
-                                event: &StreamEvent,
-                            ) {
-                                if self.finished {
-                                    return;
-                                }
-                                if !self.is_and {
-                                    if fits_first {
-                                        self.emit(Some(event), None, event.timestamp);
-                                    } else if fits_second {
-                                        self.emit(None, Some(event), event.timestamp);
-                                    }
-                                    return;
-                                }
-                                if fits_second {
-                                    let waiting = self
-                                        .first_only
-                                        .pop_front()
-                                        .or_else(|| self.either.pop_front());
-                                    if let Some(first) = waiting {
-                                        self.emit(Some(&first), Some(event), event.timestamp);
-                                        return;
-                                    }
-                                }
-                                if fits_first {
-                                    let waiting = self
-                                        .second_only
-                                        .pop_front()
-                                        .or_else(|| self.either.pop_front());
-                                    if let Some(second) = waiting {
-                                        self.emit(Some(event), Some(&second), event.timestamp);
-                                        return;
-                                    }
-                                }
-                                let wait_on = match (fits_first, fits_second) {
-                                    (true, true) => &mut self.either,
-                                    (true, false) => &mut self.first_only,
-                                    (false, true) => &mut self.second_only,
-                                    (false, false) => return,
-                                };
-                                wait_on.push_back(event.clone());
-                            }
-
-                            /// Sends one match downstream, with NULLs for a missing side.
-                            /// Without EVERY this is the last match, so the waiting events
-                            /// are dropped.
-                            fn emit(
-                                &mut self,
-                                first: Option<&StreamEvent>,
-                                second: Option<&StreamEvent>,
-                                timestamp: i64,
-                            ) {
-                                let mut event = self.factory.new_instance();
-                                event.timestamp = timestamp;
-                                for i in 0..self.first_len {
-                                    let val = first
-                                        .and_then(|f| f.before_window_data.get(i).cloned())
-                                        .unwrap_or(AttributeValue::Null);
-                                    event.before_window_data[i] = val;
-                                }
-                                for j in 0..self.second_len {
-                                    let val = second
-                                        .and_then(|s| s.before_window_data.get(j).cloned())
-                                        .unwrap_or(AttributeValue::Null);
-                                    event.before_window_data[self.first_len + j] = val;
-                                }
-                                if let Some(ref next) = self.next_processor {
-                                    if let Ok(proc) = next.lock() {
-                                        proc.process(Some(Box::new(event)));
-                                    }
-                                }
-                                if !self.is_every {
-                                    self.finished = true;
-                                    self.first_only.clear();
-                                    self.second_only.clear();
-                                    self.either.clear();
-                                }
-                            }
-                        }
-
-                        let shared_state = Arc::new(Mutex::new(SharedLogicalState {
-                            is_and: *is_and,
+                        let shared_state = Arc::new(Mutex::new(LogicalPatternState::new(
+                            *is_and,
                             is_every,
-                            finished: false,
-                            first_only: VecDeque::new(),
-                            second_only: VecDeque::new(),
-                            either: VecDeque::new(),
+                            within_ms,
                             first_len,
                             second_len,
-                            first_filter: side_filter(0)?,
-                            second_filter: side_filter(1)?,
-                            factory: StreamEventFactory::new(first_len + second_len, 0, 0),
-                            next_processor: None,
-                        }));
-
-                        /// Which side a LogicalSideProcessor feeds
-                        #[derive(Debug, Clone, Copy)]
-                        enum LogicalSide {
-                            First,
-                            Second,
-                            /// Both sides read this stream. Each event is routed to one.
-                            SameStream,
-                        }
-
-                        // Subscribes to a stream and hands each of its StreamEvents to the
-                        // shared state, which filters, buffers and produces output.
-                        struct LogicalSideProcessor {
-                            shared: Arc<Mutex<SharedLogicalState>>,
-                            side: LogicalSide,
-                            app_ctx: Arc<
-                                crate::core::config::eventflux_app_context::EventFluxAppContext,
-                            >,
-                            query_ctx: Arc<
-                                crate::core::config::eventflux_query_context::EventFluxQueryContext,
-                            >,
-                        }
-
-                        impl std::fmt::Debug for LogicalSideProcessor {
-                            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                                f.debug_struct("LogicalSideProcessor")
-                                    .field("side", &self.side)
-                                    .finish()
-                            }
-                        }
-
-                        impl Processor for LogicalSideProcessor {
-                            fn process(&self, chunk: Option<Box<dyn ComplexEvent>>) {
-                                let Ok(mut state) = self.shared.lock() else {
-                                    return;
-                                };
-                                for_each_stream_event(chunk, |se| {
-                                    let (fits_first, fits_second) = match self.side {
-                                        LogicalSide::First => (state.passes(true, se), false),
-                                        LogicalSide::Second => (false, state.passes(false, se)),
-                                        LogicalSide::SameStream => {
-                                            (state.passes(true, se), state.passes(false, se))
-                                        }
-                                    };
-                                    state.route(fits_first, fits_second, se);
-                                });
-                            }
-
-                            fn next_processor(&self) -> Option<Arc<Mutex<dyn Processor>>> {
-                                self.shared
-                                    .lock()
-                                    .ok()
-                                    .and_then(|s| s.next_processor.clone())
-                            }
-
-                            fn set_next_processor(
-                                &mut self,
-                                next: Option<Arc<Mutex<dyn Processor>>>,
-                            ) {
-                                if let Ok(mut state) = self.shared.lock() {
-                                    state.next_processor = next;
-                                }
-                            }
-
-                            fn clone_processor(
-                                &self,
-                                _ctx: &Arc<crate::core::config::eventflux_query_context::EventFluxQueryContext>,
-                            ) -> Box<dyn Processor> {
-                                Box::new(LogicalSideProcessor {
-                                    shared: Arc::clone(&self.shared),
-                                    side: self.side,
-                                    app_ctx: Arc::clone(&self.app_ctx),
-                                    query_ctx: Arc::clone(&self.query_ctx),
-                                })
-                            }
-
-                            fn get_eventflux_app_context(
-                                &self,
-                            ) -> Arc<crate::core::config::eventflux_app_context::EventFluxAppContext>
-                            {
-                                Arc::clone(&self.app_ctx)
-                            }
-
-                            fn get_eventflux_query_context(
-                                &self,
-                            ) -> Arc<
-                                crate::core::config::eventflux_query_context::EventFluxQueryContext,
-                            > {
-                                Arc::clone(&self.query_ctx)
-                            }
-
-                            fn get_processing_mode(
-                                &self,
-                            ) -> crate::core::query::processor::ProcessingMode
-                            {
-                                crate::core::query::processor::ProcessingMode::DEFAULT
-                            }
-
-                            fn is_stateful(&self) -> bool {
-                                true
-                            }
-                        }
+                            side_filter(0)?,
+                            side_filter(1)?,
+                        )));
 
                         let new_side = |side: LogicalSide| -> Arc<Mutex<dyn Processor>> {
-                            Arc::new(Mutex::new(LogicalSideProcessor {
-                                shared: Arc::clone(&shared_state),
+                            Arc::new(Mutex::new(LogicalSideProcessor::new(
+                                Arc::clone(&shared_state),
                                 side,
-                                app_ctx: Arc::clone(eventflux_app_context),
-                                query_ctx: Arc::clone(&eventflux_query_context),
-                            }))
+                                Arc::clone(eventflux_app_context),
+                                Arc::clone(&eventflux_query_context),
+                            )))
                         };
 
                         // The output chain hangs off the shared state, so linking any one

@@ -121,6 +121,10 @@ impl StreamPreState {
         &mut self.pending_state_event_list
     }
 
+    pub fn get_new_list_mut(&mut self) -> &mut VecDeque<StateEvent> {
+        &mut self.new_and_every_state_event_list
+    }
+
     pub fn get_new_list(&self) -> &VecDeque<StateEvent> {
         &self.new_and_every_state_event_list
     }

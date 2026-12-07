@@ -316,11 +316,11 @@ registration over `inventory`/`linkme` crates for WASM compatibility.
 
 ---
 
-## Ignored Tests Breakdown (169 total, including 46 doc tests)
+## Ignored Tests Breakdown (167 total, including 46 doc tests)
 
 | Category                            | Count | Notes                                                                  |
 |-------------------------------------|-------|------------------------------------------------------------------------|
-| Compatibility: patterns             | 14    | NOT patterns, count syntax, chained logical, WITHIN, WHERE semantics   |
+| Compatibility: patterns             | 13    | NOT patterns, count syntax, chained logical, WHERE semantics           |
 | Compatibility: tables               | 15    | PARTITION BY, triggers with tables, complex JOINs                      |
 | Compatibility: partitions           | 12    | Per-partition aggregation isolation, multiple keys                     |
 | Compatibility: windows              | 9     | Timing-sensitive, cron syntax, sort criteria, batch semantics          |
@@ -334,7 +334,6 @@ registration over `inventory`/`linkme` crates for WASM compatibility.
 | PATTERN/SEQUENCE (app_runner)       | 4     | Pattern syntax in old test format                                      |
 | Collection aggregation E2E          | 6     | Double output wiring issue                                             |
 | Session window                      | 3     | GROUP BY / aggregation syntax verification                             |
-| Pattern phase 2b4                   | 1     | Proactive WITHIN expiry (Phase 3)                                      |
 | Pattern EVERY overlapping           | 1     | Sliding window with count quantifiers                                  |
 | CASE NULL in WHEN                   | 1     | SQL parser NULL in WHEN clause                                         |
 | App runner tables                   | 2     | INSERT INTO TABLE, multiple table JOINs                                |
@@ -383,14 +382,13 @@ priority.
 
 ### Priority 4: Pattern Processing Gaps
 
-Based on 14 ignored compatibility pattern tests:
+Based on 13 ignored compatibility pattern tests:
 
 | Gap                                                              | Impact                      |
 |------------------------------------------------------------------|-----------------------------|
 | NOT pattern syntax (`NOT A FOR duration`)                        | Absent event detection      |
 | Count pattern SQL syntax (`A{3}`, `A{2,5}` from SQL)             | Pattern quantifiers via SQL |
 | Chained logical operators (`A AND B AND C`)                      | Complex boolean patterns    |
-| WITHIN timeout behavior                                          | Timing correctness          |
 
 ### Priority 5: Per-Partition Aggregation Isolation
 

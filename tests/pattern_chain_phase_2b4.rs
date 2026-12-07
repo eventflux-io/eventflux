@@ -82,11 +82,8 @@ fn test_2b4_0_within_success() {
 /// Pattern A → B (WITHIN 10000 ms, which is 10 seconds)
 /// Events [A(t=0), B(t=15000)] → EXPIRED, because B arrives 15 s after A
 ///
-/// Ignored because checking WITHIN expiry ahead of time was put off to Phase 3
-/// (absent patterns). Expiry currently needs explicit expire_events() calls, or a
-/// TimerWheel for automatic expiry, which does not exist yet.
+/// B's processor checks WITHIN when it matches, so no expire_events() call is needed.
 #[test]
-#[ignore = "Proactive WITHIN expiry deferred to Phase 3"]
 fn test_2b4_1_within_expired() {
     println!("\n=== Testing A -> B (WITHIN 10s), events [A(t=0), B(t=15000)] ===");
 

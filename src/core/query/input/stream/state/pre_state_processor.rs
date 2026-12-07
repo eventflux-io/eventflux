@@ -176,14 +176,17 @@ pub trait PreStateProcessor: Debug + Send + Sync {
     /// Example: `A -> B within 5 sec` sets within_time = 5000.
     ///
     /// **Parameters**:
-    /// - `within_time`: limit in milliseconds. 0 or less means no limit in the default
-    ///   implementation.
+    /// - `within_time`: limit in milliseconds of event time. 0 or less means no limit.
     fn set_within_time(&mut self, within_time: i64);
 
-    /// Drop pending StateEvents that are older than the WITHIN limit at `timestamp`.
+    /// Drop the pending and new StateEvents whose start is more than the WITHIN limit
+    /// before `timestamp`. Does nothing with no limit set.
+    ///
+    /// The matching code drops expired states on its own, so this is only needed to
+    /// free state early.
     ///
     /// **Parameters**:
-    /// - `timestamp`: current processing time in milliseconds
+    /// - `timestamp`: event time in milliseconds to measure against
     fn expire_events(&mut self, timestamp: i64);
 
     // ===== State Identification =====
